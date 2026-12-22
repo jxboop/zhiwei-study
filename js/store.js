@@ -11,8 +11,8 @@
   const DEFAULT_SETTINGS = Object.freeze({ mode: 'solve', theme: 'auto', reading: 'normal', contextCompress: true, progressiveHints: false });
 
   function makeDefaultState() {
-    return {
-      version: 1,
+    const s = {
+      version: 2,
       conversations: [],
       activeId: null,
       notes: [],
@@ -21,6 +21,8 @@
       settings: { ...DEFAULT_SETTINGS },
       meta: { createdAt: Date.now() },
     };
+    if (window.ZWMemory) { s.learner = window.ZWMemory.makeDefaultLearner(); s.memory = window.ZWMemory.makeDefaultMemory(); Object.assign(s.settings, window.ZWMemory.normalizeSettings({})); }
+    return s;
   }
 
   function uid(prefix) {
@@ -153,7 +155,9 @@
       reading: ['normal', 'comfortable', 'large'].includes(settingsRaw.reading) ? settingsRaw.reading : 'normal',
       contextCompress: settingsRaw.contextCompress !== false,
       progressiveHints: Boolean(settingsRaw.progressiveHints),
+      ...(window.ZWMemory ? window.ZWMemory.normalizeSettings(settingsRaw) : {}),
     };
+    if (window.ZWMemory) { base.learner = window.ZWMemory.normalizeLearner(raw.learner); base.memory = window.ZWMemory.normalizeMemory(raw.memory); }
     if (Array.isArray(raw.conversations)) {
       const seen = new Set();
       for (const c of raw.conversations) {

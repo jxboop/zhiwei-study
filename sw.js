@@ -1,5 +1,5 @@
 /* 知微 · 离线外壳 Service Worker（支持根目录与 GitHub Pages 子路径；不缓存 API） */
-const CACHE = 'zhiwei-shell-v1.2.7';
+const CACHE = 'zhiwei-shell-v1.2.8';
 const BASE = new URL('./', self.location.href);
 const API_PREFIX = new URL('./api/', self.location.href).pathname;
 const at = (rel) => new URL(rel, BASE).href;
@@ -8,6 +8,7 @@ const CORE_REL = [
   './index.html',
   './css/app.css',
   './js/icons.js',
+  './js/learning/memory.js',
   './js/store.js',
   './js/markdown.js',
   './js/client-ai.js',

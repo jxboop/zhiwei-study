@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.7.0';
+  const APP_VERSION = '1.8.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -381,16 +381,17 @@
     const stats = getStats();
     const onNotes = state.page === 'notes';
     const onReview = state.page === 'review';
+    const onLearning = state.page === 'learning';
     const solveBtn = $('#modeSolve');
     const chatBtn = $('#modeChat');
-    if (solveBtn) solveBtn.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'solve');
-    if (chatBtn) chatBtn.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'chat');
+    if (solveBtn) solveBtn.classList.toggle('active', !onNotes && !onReview && !onLearning && conv && conv.mode === 'solve');
+    if (chatBtn) chatBtn.classList.toggle('active', !onNotes && !onReview && !onLearning && conv && conv.mode === 'chat');
     const titleEl = $('#topTitle');
     const kickEl = $('#topKicker');
-    if (titleEl) titleEl.textContent = onReview ? '闭卷再战' : (onNotes ? '错题本' : (conv && conv.messages.length ? conv.title : '新对话'));
-    if (kickEl) kickEl.textContent = onReview ? 'RECALL · 先自己想，再看答案' : (onNotes ? 'REVIEW · 错题回顾' : (conv ? modeLabel(conv.mode) + '模式 · ' + (stats.todayCount ? '今日已学 ' + stats.todayCount + ' 轮' : '随时开始') : '数学学习助手'));
+    if (titleEl) titleEl.textContent = onLearning ? '我的学习' : (onReview ? '闭卷再战' : (onNotes ? '错题本' : (conv && conv.messages.length ? conv.title : '新对话')));
+    if (kickEl) kickEl.textContent = onLearning ? 'MEMORY · 知微如何理解你' : (onReview ? 'RECALL · 先自己想，再看答案' : (onNotes ? 'REVIEW · 错题回顾' : (conv ? modeLabel(conv.mode) + '模式 · ' + (stats.todayCount ? '今日已学 ' + stats.todayCount + ' 轮' : '随时开始') : '数学学习助手')));
     const exportBtn = $('#exportBtn');
-    if (exportBtn) exportBtn.hidden = onNotes || onReview || !conv || !conv.messages.some((m) => m.role === 'assistant' && m.content && !m.error);
+    if (exportBtn) exportBtn.hidden = onNotes || onReview || onLearning || !conv || !conv.messages.some((m) => m.role === 'assistant' && m.content && !m.error);
     const notesBtn = $('#notesBtn');
     if (notesBtn) notesBtn.classList.toggle('active', onNotes);
     updateThemeIcon();
@@ -399,11 +400,13 @@
     const conv = getActiveConv();
     const onNotes = state.page === 'notes';
     const onReview = state.page === 'review';
+    const onLearning = state.page === 'learning';
     const ns = $('#navSolve'), nc = $('#navChat'), nn = $('#navNotes'), nr = $('#navReview');
-    if (ns) ns.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'solve');
-    if (nc) nc.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'chat');
+    if (ns) ns.classList.toggle('active', !onNotes && !onReview && !onLearning && conv && conv.mode === 'solve');
+    if (nc) nc.classList.toggle('active', !onNotes && !onReview && !onLearning && conv && conv.mode === 'chat');
     if (nn) nn.classList.toggle('active', onNotes);
     if (nr) nr.classList.toggle('active', onReview);
+    const nl = $('#navLearning'); if (nl) nl.classList.toggle('active', onLearning);
     const due = D.notes.filter((n) => !n.mastered).length;
     const badge = $('#notesBadge');
     if (badge) {
@@ -505,6 +508,7 @@
   function renderMain() {
     if (state.page === 'notes') renderNotesPage();
     else if (state.page === 'review') renderReviewPage();
+    else if (state.page === 'learning') renderLearningPage();
     else renderChatPage();
   }
   function focusComposer() {
@@ -554,7 +558,7 @@
   }
   function openPage(page) {
     closeSidebar();
-    state.page = page === 'notes' ? 'notes' : (page === 'review' ? 'review' : 'chat');
+    state.page = ['notes', 'review', 'learning'].includes(page) ? page : 'chat';
     state.notesFilter = state.notesFilter || 'all';
     renderAll();
     const np = $('.notes-page');
@@ -1040,13 +1044,25 @@
         if (metaOut) metaOut.error = String((e && e.message) || e);
       }
     }
+    // 跨对话学习记忆：按当前问题检索相关知识点/错因/自述目标，作为独立背景消息，不并入用户题干
+    try {
+      if (window.ZWMemory) {
+        const lastQuestion = [...raw].reverse().find((m) => m.role === 'user');
+        const memoryText = window.ZWMemory.buildContext(D, lastQuestion ? lastQuestion.content || '' : '', Date.now());
+        if (memoryText) {
+          working = [{ role: 'user', content: memoryText, background: true }, ...working];
+          if (metaOut && window.ZWContext) metaOut.estimatedTokens = (Number(metaOut.estimatedTokens) || 0) + window.ZWContext.estimateTextTokens(memoryText);
+        }
+      }
+    } catch (e) { /* 记忆引擎失败不应阻塞对话 */ }
     const out = [];
     for (const m of working) {
       const item = { role: m.role, content: m.content || '' };
+      if (m.background) item.background = true;
       if (m.role === 'user' && m.images && m.images.length) item.images = m.images.map((img) => ({ ...img }));
       // 连续的用户消息（例如上一轮失败后用户补发「继续」）合并成一条发给模型，避免模型只看到最后一句「继续」
       const prev = out[out.length - 1];
-      if (item.role === 'user' && prev && prev.role === 'user') {
+      if (item.role === 'user' && prev && prev.role === 'user' && !item.background && !prev.background) {
         const mergedImages = (prev.images ? prev.images.length : 0) + (item.images ? item.images.length : 0);
         if (mergedImages <= 4) {
           if (item.content.trim()) prev.content = prev.content.trim() ? prev.content + '\n\n' + item.content : item.content;
@@ -1058,7 +1074,7 @@
     }
     while (out.length > 1 && out[0].role !== 'user') out.shift();
     if (D.settings.progressiveHints) {
-      const lastUser = [...out].reverse().find((m) => m.role === 'user');
+      const lastUser = [...out].reverse().find((m) => m.role === 'user' && !m.background);
       if (lastUser) lastUser.content = (lastUser.content ? lastUser.content + '\n\n' : '') + '【本次请使用「渐进提示」模式：只给出下一步的思考方向或一个引导问题，最多给一个关键公式或第一步，不要给出完整解答、后续步骤或最终答案。回答结尾请提示：想继续可发送「继续提示」，想看完整解答请先关闭渐进提示。】';
     }
     return out;
@@ -2213,6 +2229,33 @@
   }
 
   /* ---------------- 错题本 ---------------- */
+  /* ---------------- 我的学习：跨对话长期记忆（v1.8.0，按 GPT 架构设计第一阶段） ---------------- */
+  function renderLearningPage() {
+    const main = $('#mainContent'); if (!main) return;
+    if (!window.ZWMemory) { main.innerHTML = '<div class="notes-page"><div class="notes-wrap"><p class="muted">学习记忆模块未加载。</p></div></div>'; return; }
+    const M = window.ZWMemory; M.syncLearningEvents(D);
+    const enabled = Boolean(D.settings.memoryEnabled);
+    const p = D.learner.profile || {};
+    const concepts = (D.memory.conceptStates || []).slice().sort((a, b) => (b.failed + b.hinted + b.independent) - (a.failed + a.hinted + a.independent));
+    const patterns = D.memory.mistakePatterns || [];
+    const events = (D.memory.events || []).slice(-8).reverse();
+    const conceptCards = concepts.length ? '<div class="memory-grid">' + concepts.map((c) => '<article class="memory-card"><div class="memory-card-top"><b>' + esc(M.conceptLabel(c.conceptId)) + '</b><span class="memory-status ' + esc(c.status) + '">' + esc(c.statusLabel) + '</span></div><div class="memory-counts"><span>独立做对 ' + c.independent + '</span><span>提示后会 ' + c.hinted + '</span><span>不会 ' + c.failed + '</span></div><ul class="memory-evidence">' + c.evidence.slice().reverse().map((e) => '<li>' + esc(formatShortDate(e.at)) + ' · ' + esc(e.result === 'good' && !e.hintUsed ? '独立做对' : (e.result === 'hard' || e.hintUsed ? '提示/解析后会' : '不会')) + (e.errorTag ? ' · ' + esc(M.ERROR_LABELS[e.errorTag] || e.errorTag) : '') + '</li>').join('') + '</ul></article>').join('') + '</div>'
+      : '<div class="memory-empty">还没有学习证据。完成错题复习并标注错因后，知微会按知识点汇总你的独立完成、提示后会、不会等真实记录；或点击上方「重新分析本地记录」。</div>';
+    const patternHtml = patterns.length ? '<div class="memory-patterns">' + patterns.map((m) => '<div class="memory-pattern"><b>' + esc(m.label) + '</b><span>' + m.count + ' 次证据</span><small>涉及：' + esc(m.conceptIds.map(M.conceptLabel).join('、') || '未关联知识点') + '</small></div>').join('') + '</div>' : '<div class="memory-empty small">暂无重复错因模式（需要至少出现在复习记录中并选择错因）。</div>';
+    const eventHtml = events.length ? '<ul class="memory-events">' + events.map((e) => '<li><code>' + esc(e.sourceKey) + '</code><span>复习结果：' + esc(e.observation.result === 'good' && !e.observation.hintUsed ? '独立做对' : (e.observation.result === 'hard' || e.observation.hintUsed ? '提示/解析后会' : '不会')) + ' · 知识点：' + esc(e.conceptIds.map(M.conceptLabel).join('、')) + ' · ' + esc(formatShortDate(e.occurredAt)) + '</span></li>').join('') + '</ul>' : '<div class="memory-empty small">还没有学习事件。事件由复习日志确定性生成，带 sourceKey 幂等，不会重复计入。</div>';
+    main.innerHTML = '<div class="notes-page"><div class="notes-wrap memory-page">' +
+      '<section class="notes-hero"><div class="notes-hero-copy"><span class="kicker">LEARNING MEMORY · 以学习者为中心</span><h2>知微<em>如何理解你。</em></h2><p>这不是聊天记录，而是从所有对话与复习证据中积累的学习档案。它只用于调整教学背景：当前题原文与本轮要求永远优先；不由模型直接修改你的画像。默认关闭，开启后才向模型发送相关背景。</p></div>' +
+      '<div class="notes-stats"><div class="note-stat"><span>记忆状态</span><b>' + (enabled ? '已开启' : '已关闭') + '</b></div><div class="note-stat"><span>学习事件</span><b>' + (D.memory.events || []).length + '</b></div><div class="note-stat"><span>知识点</span><b>' + concepts.length + '</b></div><div class="note-stat"><span>错因模式</span><b>' + patterns.length + '</b></div></div></section>' +
+      '<div class="review-toolbar"><button type="button" class="btn ' + (enabled ? 'soft' : 'primary') + '" data-action="toggle-learning-memory">' + I('spark') + (enabled ? '暂停跨对话记忆' : '启用跨对话记忆') + '</button><button type="button" class="btn soft" data-action="rebuild-learning-memory">' + I('refresh') + '重新分析本地记录</button><button type="button" class="btn ghost danger" data-action="clear-learning-memory">' + I('trash') + '清空学习记忆</button></div>' +
+      '<section class="memory-section"><h3>我的目标与讲解偏好（由我确认，优先于推断）</h3><div class="memory-form"><label><span>学习目标</span><input id="learningGoal" type="text" maxlength="200" placeholder="例如：线性代数期末能独立做出二次型大题" value="' + esc(p.goal || '') + '"></label><label><span>考试日期</span><input id="learningDate" type="date" value="' + esc(p.examDate || '') + '"></label><label><span>讲解偏好</span><input id="learningPreference" type="text" maxlength="240" placeholder="例如：先用反例讲清定理条件，再给 formal 推导" value="' + esc(p.preference || '') + '"></label><button type="button" class="btn primary" data-action="save-learning-memory">' + I('check') + '保存到学习档案</button></div></section>' +
+      '<section class="memory-section"><h3>知识掌握证据（不显示虚假百分比，只列可追溯证据）</h3>' + conceptCards + '</section>' +
+      '<section class="memory-section"><h3>错因模式（来自复习日志，不由模型猜测）</h3>' + patternHtml + '</section>' +
+      '<section class="memory-section"><h3>最近学习事件（幂等 sourceKey）</h3>' + eventHtml + '</section>' +
+      '<p class="review-footnote">隐私：所有对话、错题、学习事件与记忆只保存在本机 IndexedDB，随 JSON 备份导出；开启后只把与当前问题相关的目标/偏好/证据摘要注入当前对话上下文，不把所有聊天记录上传。关闭记忆后下一轮不再发送（当前正在发送的请求不受影响）。清空会移除学习档案与记忆事件，但对话、错题和复习记录保持不变；重新分析可再次生成。</p>' +
+      '</div></div>';
+    const rp = $('.memory-page'); if (rp) rp.scrollTop = 0;
+  }
+
   /* ---------------- 闭卷再战：错题主动回忆与间隔复习（v1.3.0，GPT 产品建议 P0） ---------------- */
   const REVIEW_LADDER_DAYS = [1, 3, 7, 14, 30];
   const REVIEW_RESULT_LABEL = { again: '不会', hard: '提示/解析后会', good: '独立做对' };
@@ -2466,6 +2509,7 @@
     const note = D.notes.find((n) => n.id === questionId);
     if (!note) { s.idx++; renderReviewPage(); return; }
     const info = scheduleReviewResult(questionId, result, { hintUsed: s.hintUsed, startedAt: s.startedAt, errorTag });
+    try { if (window.ZWMemory) window.ZWMemory.syncLearningEvents(D); } catch (e) { /* memory optional */ }
     s.results.push({ questionId, title: note.title, result, ...(errorTag ? { errorTag } : {}) });
     s.idx++;
     s.showAnswer = false;
@@ -3195,6 +3239,31 @@
       }
       case 'go-solve': requestMode('solve'); break;
       case 'open-context-info': openContextInfo(); break;
+      case 'toggle-learning-memory': {
+        if (!window.ZWMemory) break;
+        D.settings.memoryEnabled = !D.settings.memoryEnabled;
+        if (D.settings.memoryEnabled) { window.ZWMemory.syncLearningEvents(D); window.ZWMemory.recomputeDerived(D); }
+        persistNow().then((ok) => { renderAll(); showToast(ok ? (D.settings.memoryEnabled ? '跨对话学习记忆已开启：下一轮起会把相关学习背景带入所有对话。' : '已暂停跨对话记忆：下一轮不再发送学习背景。') : '保存失败，请重试。', ok ? '' : 'error'); });
+        break;
+      }
+      case 'save-learning-memory': {
+        if (!window.ZWMemory) break;
+        window.ZWMemory.recordExplicitProfile(D, { goal: ($('#learningGoal') || {}).value || '', examDate: ($('#learningDate') || {}).value || '', preference: ($('#learningPreference') || {}).value || '' });
+        persistNow().then((ok) => { renderAll(); showToast(ok ? (D.settings.memoryEnabled ? '学习档案已保存，下一次提问生效。' : '学习档案已保存；开启「启用跨对话记忆」后才会发送。') : '保存失败，请重试。', ok ? '' : 'error'); });
+        break;
+      }
+      case 'rebuild-learning-memory': {
+        if (!window.ZWMemory) break;
+        const added = window.ZWMemory.syncLearningEvents(D); window.ZWMemory.recomputeDerived(D);
+        persistSoon(); renderAll();
+        showToast('已重新分析本地复习记录：新增 ' + added + ' 条学习事件。');
+        break;
+      }
+      case 'clear-learning-memory': {
+        if (!window.ZWMemory) break;
+        confirmDialog({ title: '清空学习记忆？', message: '会删除学习目标、偏好、学习事件和知识点状态，并关闭跨对话记忆。对话、错题和复习记录保持不变。', confirmLabel: '清空并关闭', danger: true, onConfirm: () => { window.ZWMemory.clearMemory(D); persistSoon(); renderAll(); showToast('已清空学习记忆并暂停发送；对话、错题和复习记录不变。'); } });
+        break;
+      }
       case 'toggle-progressive-hints': {
         D.settings.progressiveHints = !D.settings.progressiveHints;
         persistSoon();
@@ -3415,6 +3484,7 @@
       try { D = await Store.load(); }
       catch (e) { D = Store.makeDefaultState(); showToast('读取本地数据失败，本次会以空白状态启动。', 'error'); }
       restoredPending = restorePendingJobRefs(D);
+      try { if (window.ZWMemory && window.ZWMemory.syncLearningEvents(D)) persistSoon(200); } catch (e) { /* memory optional */ }
       // 修复旧版卡住后留下的空回答占位：页面被关闭/连接中断后，不该永远停在「加载中」
       for (const c of (D.conversations || [])) {
         for (const m of (c.messages || [])) {
@@ -3479,7 +3549,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222h', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222i', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
