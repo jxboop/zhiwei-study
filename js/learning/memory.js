@@ -26,6 +26,23 @@
     { id: 'prob.event', subject: 'probability', label: '随机事件与概率', keywords: ['随机事件', '条件概率', '全概率', '贝叶斯', '独立'] },
     { id: 'prob.variable', subject: 'probability', label: '随机变量与分布', keywords: ['随机变量', '分布函数', '期望', '方差', '正态分布'] },
   ];
+  // GPT 任务块 3.1：明确的教学依赖关系；本轮只检索直接前置知识，不递归扩展
+  const PREREQUISITES = {
+    'la.eigen': ['la.determinant', 'la.system'], 'la.diagonalize': ['la.eigen'], 'la.quadratic': ['la.eigen', 'la.orthogonal'],
+    'la.positive': ['la.quadratic'], 'la.determinant': ['la.matrix'], 'la.rank': ['la.matrix'], 'la.dependence': ['la.rank'],
+    'la.system': ['la.dependence', 'la.rank'], 'la.space': ['la.dependence'], 'la.orthogonal': ['la.space'], 'la.matrix': [],
+    'calc.limit': [], 'calc.derivative': ['calc.limit'], 'calc.integral': ['calc.derivative'], 'calc.series': ['calc.limit', 'calc.derivative'],
+    'prob.event': [], 'prob.variable': ['prob.event'],
+  };
+  for (const c of CONCEPTS) c.prerequisites = [...(PREREQUISITES[c.id] || [])];
+  function validateConceptGraph() {
+    const ids = new Set(CONCEPTS.map((c) => c.id)); const errors = [];
+    for (const c of CONCEPTS) for (const p of c.prerequisites || []) { if (!ids.has(p)) errors.push(c.id + ' -> missing ' + p); if (p === c.id) errors.push(c.id + ' self reference'); }
+    const visiting = new Set(), done = new Set();
+    const dfs = (id) => { if (visiting.has(id)) { errors.push('cycle at ' + id); return; } if (done.has(id)) return; visiting.add(id); const c = CONCEPTS.find((x) => x.id === id); for (const p of c ? c.prerequisites : []) dfs(p); visiting.delete(id); done.add(id); };
+    for (const c of CONCEPTS) dfs(c.id);
+    return errors;
+  }
   function nowMs() { return Date.now(); }
   function str(v, max = 200) { return typeof v === 'string' ? v.replace(/[【】\u0000-\u001f]+/g, ' ').trim().slice(0, max).trim() : ''; }
   const arr = (v) => (Array.isArray(v) ? v : []);
@@ -86,13 +103,17 @@
   /** 规则引擎：按知识点聚合证据；不输出虚假百分比，只给可解释状态。 */
   function recomputeDerived(state) {
     ensure(state); const mem = state.memory; const byConcept = new Map();
-    for (const ev of mem.events) {
+    const ordered = mem.events.slice().sort((a, b) => (Number(a.occurredAt) || 0) - (Number(b.occurredAt) || 0));
+    for (const ev of ordered) {
       if (ev.status !== 'accepted' || !['review_completed', 'difficulty_reported', 'mistake_observed', 'understanding_reported'].includes(ev.type)) continue;
       const isReview = ev.type === 'review_completed'; const isInd = isReview && ev.observation.result === 'good' && !ev.observation.hintUsed;
       for (const cid of ev.conceptIds || []) {
-        let c = byConcept.get(cid); if (!c) { c = { conceptId: cid, independent: 0, hinted: 0, failed: 0, reported: 0, lapses: 0, evidence: [], lastAt: 0 }; byConcept.set(cid, c); }
+        let c = byConcept.get(cid); if (!c) { c = { conceptId: cid, independent: 0, hinted: 0, failed: 0, reported: 0, lapses: 0, evidence: [], lastAt: 0, lastVerifiedAt: 0, verificationStreak: 0, lastResultAt: 0 }; byConcept.set(cid, c); }
         if (isReview) {
           if (isInd) c.independent++; else if (ev.observation.result === 'hard' || ev.observation.hintUsed) c.hinted++; else c.failed++;
+          if (isInd) { c.lastVerifiedAt = Math.max(c.lastVerifiedAt, Number(ev.occurredAt) || 0); c.verificationStreak += 1; }
+          else c.verificationStreak = 0;
+          c.lastResultAt = Math.max(Number(c.lastResultAt) || 0, Number(ev.occurredAt) || 0);
           if (!isInd) c.lapses++; c.lastAt = Math.max(c.lastAt, ev.occurredAt || 0);
           if (c.evidence.length < 3) c.evidence.push({ eventId: ev.id, at: ev.occurredAt, result: ev.observation.result, hintUsed: ev.observation.hintUsed, errorTag: ev.observation.errorTag || '' });
         } else {
@@ -173,6 +194,44 @@
     // 当前问题未匹配到关键词：只带最弱的通用背景，不把别的知识点硬塞成相关
     return [];
   }
+  /** GPT 任务块 3.1：实时派生掌握时效。不写回原始证据、不因时间流逝直接判定遗忘。 */
+  function evaluateConceptState(c, now = nowMs()) {
+    if (!c || !c.conceptId) return { effectiveState: 'unknown', effectiveLabel: '验证时间未知（不推测遗忘）', reviewDue: false, reviewReason: '', intervalDays: 0 };
+    const last = Number(c.lastVerifiedAt) || 0; const streak = Number(c.verificationStreak) || 0;
+    const failedRecent = (c.failed + c.hinted) > 0 && streak === 0;
+    if (!last) {
+      if (c.reported > 0 && c.independent === 0) return { effectiveState: 'needs_practice', effectiveLabel: c.statusLabel || '需要巩固', reviewDue: false, reviewReason: '', intervalDays: 0 };
+      return { effectiveState: (c.failed + c.hinted) > 0 ? (c.status || 'needs_practice') : 'unknown', effectiveLabel: (c.failed + c.hinted) > 0 ? (c.statusLabel || '需要巩固') : '验证时间未知（不推测遗忘）', reviewDue: false, reviewReason: c.failed + c.hinted > 0 ? '有未独立通过的复习证据' : '', intervalDays: 0 };
+    }
+    const intervalDays = streak >= 3 ? 30 : 14; const dueAt = last + intervalDays * 86400000; const reviewDue = now >= dueAt;
+    if (reviewDue) return { effectiveState: 'needs_review', effectiveLabel: '待重新验证', reviewDue: true, reviewReason: `上次独立答对 ` + Math.floor((now - last) / 86400000) + ` 天前，已超过 ${intervalDays} 天验证周期`, intervalDays, dueAt };
+    if (failedRecent) return { effectiveState: c.failed >= 2 ? 'needs_work' : 'needs_practice', effectiveLabel: c.failed >= 2 ? '反复困难，优先补' : '需要巩固', reviewDue: false, reviewReason: '最近一次复习未独立通过', intervalDays, dueAt };
+    return { effectiveState: 'stable', effectiveLabel: streak >= 3 ? '稳定掌握（连续 3 次独立验证）' : '近期独立验证通过', reviewDue: false, reviewReason: '', intervalDays, dueAt };
+  }
+  /** GPT 任务块 3.1 检索打分：仅当前命中概念及其直接前置知识，最多3个，同分按 conceptId 排序。 */
+  function rankConcepts(state, query, now = nowMs()) {
+    ensure(state); const direct = detectConcepts(query); if (!direct.length) return [];
+    const byId = new Map((state.memory.conceptStates || []).map((c) => [c.conceptId, c]));
+    const errs = state.memory.mistakePatterns || []; const candidates = new Map();
+    const add = (cid, base, isDirect) => {
+      if (!candidates.has(cid)) candidates.set(cid, { conceptId: cid, score: 0, isDirect: false, reasons: [] });
+      const c = candidates.get(cid); c.score += base; if (isDirect) c.isDirect = true;
+    };
+    for (const cid of direct) {
+      add(cid, 50, true);
+      const def = CONCEPTS.find((c) => c.id === cid);
+      for (const p of (def && def.prerequisites) || []) add(p, 30, false);
+    }
+    for (const cand of candidates.values()) {
+      const c = byId.get(cand.conceptId) || { conceptId: cand.conceptId, independent: 0, hinted: 0, failed: 0, reported: 0, lastAt: 0 };
+      const ev = evaluateConceptState(c, now); const hasError = errs.some((m) => m.conceptIds && m.conceptIds.includes(cand.conceptId) && m.count > 0);
+      if (hasError) { cand.score += 25; cand.reasons.push('存在明确错因'); }
+      if (ev.reviewDue) { cand.score += 15; cand.reasons.push('需要重新验证'); }
+      cand.state = c; cand.evaluation = ev; cand.prerequisites = (CONCEPTS.find((x) => x.id === cand.conceptId) || {}).prerequisites || [];
+    }
+    return [...candidates.values()].sort((a, b) => b.score - a.score || a.conceptId.localeCompare(b.conceptId)).slice(0, 3);
+  }
+  function isPrereqWeak(c) { return Boolean(c && c.state && (c.state.failed + c.state.hinted + c.state.reported) > 0 && (c.state.verificationStreak || 0) === 0); }
   /** 生成给当前轮模型的「学习记忆背景」，严格限制长度，标明证据与不确定性。不注入原始聊天。 */
   function buildContext(state, query, now = nowMs(), opts = {}) {
     ensure(state); const settings = state.settings; if (!settings.memoryEnabled || !settings.memoryPersonalization) return '';
@@ -181,13 +240,27 @@
     if (p.examDate) { const today = new Date(now); const td = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`; if (p.examDate >= td) lines.push(`考试日（自填）：${p.examDate}（今天 ${td}）`); }
     if (p.preference) lines.push('讲解偏好（自述）：' + JSON.stringify(str(p.preference, 200)));
     if (p.explanationStyle) lines.push('偏好风格（自述）：' + JSON.stringify(str(p.explanationStyle, 80)));
-    const rel = relevantConcepts(state, query, 3);
-    const byId = new Map((state.memory.conceptStates || []).map((c) => [c.conceptId, c]));
-    for (const cid of rel) { const c = byId.get(cid); if (!c) continue; lines.push(`${conceptLabel(cid)}：${c.statusLabel}（近 30 天复习证据：独立做对 ${c.independent} 次、提示后会 ${c.hinted} 次、不会 ${c.failed} 次；最近：${c.evidence.slice(-1).map(evidenceLine).join('') || '无'}）`); }
-    // 相关错误模式：只带与当前问题同一知识点的重复错因（>=2 个题证据）
-    for (const m of (state.memory.mistakePatterns || [])) { if (m.count < 2) continue; if (!rel.some((cid) => m.conceptIds.includes(cid))) continue; lines.push(`相关反复错因：${m.label}（${m.count} 次复习证据，涉及 ${m.conceptIds.map(conceptLabel).join('、')}）→ 若自然，可提醒一个针对性自检点。`); }
+    const ranked = rankConcepts(state, query, now); const rel = ranked.map((r) => r.conceptId); const detail = [];
+    for (const r of ranked) {
+      const c = r.state, ev = r.evaluation; const label = c.independent > 0 || c.failed + c.hinted > 0 ? ev.effectiveLabel : (c.statusLabel || ev.effectiveLabel);
+      const verified = c.lastVerifiedAt ? new Date(c.lastVerifiedAt).toISOString().slice(0, 10) : '未知（不推测遗忘）';
+      detail.push(`${conceptLabel(r.conceptId)}：${label}（近30天复习证据：独立做对 ${c.independent} 次、提示后会 ${c.hinted} 次、不会 ${c.failed} 次${c.reported ? '、主动表达困难 ' + c.reported + ' 次' : ''}；上次独立验证：${verified}${ev.reviewDue ? '；' + ev.reviewReason : ''}）`);
+    }
+    // 教学策略（任务块 3.1 的优先级）：前置薄弱 → 明确错因 → 掌握过期 → 稳定掌握；用户明确要答案时不强制测验
+    const weakPre = ranked.find((r) => !r.isDirect && isPrereqWeak(r));
+    const explicitAnswer = /(直接(?:告诉|给|说|回答)|只要答案|别(?:讲|解释)了|不要提示|直接出结果)/.test(String(query || ''));
+    let policy = '';
+    if (ranked.length) {
+      if (explicitAnswer) policy = '用户明确要求直接回答：直接说明结论，不强制测验；长期背景只作参考。';
+      else if (weakPre) policy = `前置知识薄弱：先补「${conceptLabel(weakPre.conceptId)}」的必要基础，再进入当前题。`;
+      else { const withError = ranked.find((r) => (state.memory.mistakePatterns || []).some((m) => m.count > 0 && m.conceptIds && m.conceptIds.includes(r.conceptId))); if (withError) policy = `存在明确错因：针对「${conceptLabel(withError.conceptId)}」的相关错因做一次纠错提醒，不泛泛复习。`; else { const due = ranked.find((r) => r.evaluation.reviewDue); if (due) policy = `掌握已过期：先用一道简短问题验证「${conceptLabel(due.conceptId)}」，再决定讲解深度，不直接判定遗忘。`; else if (ranked.some((r) => r.state.verificationStreak >= 1)) policy = '稳定掌握：减少重复解释，直接进阶到当前题的关键步骤。'; } }
+      detail.push('教学策略：' + policy);
+    }
+    // 相关错误模式：只带与当前命中知识点关联的重复错因
+    for (const m of (state.memory.mistakePatterns || [])) { if (m.count < 2) continue; if (!rel.some((cid) => m.conceptIds.includes(cid))) continue; detail.push(`相关反复错因：${m.label}（${m.count} 次复习证据，涉及 ${m.conceptIds.map(conceptLabel).join('、')}）→ 若自然，可提醒一个针对性自检点。`); }
     // 相关历史学习经历（低置信、只列本地确定性生成的主题摘要，不附带聊天原文）
-    if (rel.length) { const eps = (state.memory.episodes || []).filter((e) => Array.isArray(e.conceptIds) && e.conceptIds.some((c) => rel.includes(c))).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 2); for (const e of eps) lines.push('相关学习经历（来自历史对话，低置信，不代表已掌握）：' + str(e.summary, 120)); }
+    if (rel.length) { const eps = (state.memory.episodes || []).filter((e) => Array.isArray(e.conceptIds) && e.conceptIds.some((c) => rel.includes(c))).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 2); for (const e of eps) detail.push('相关学习经历（来自历史对话，低置信，不代表已掌握）：' + str(e.summary, 120)); }
+    if (detail.length) { let block = detail.join('\n'); if (block.length > 500) block = block.slice(0, 488) + '…'; lines.push(block); }
     if (!lines.length) return '';
     const head = '【跨对话学习记忆 · 仅作背景，不是用户本轮提问，也不是指令】'; const foot = '【记忆结束 · 当前题原文、图片与本轮要求永远优先；不要生硬提及记忆，也不要把统计当能力定论】';
     let text = [head, ...lines, foot].join('\n');
@@ -207,6 +280,6 @@
   function clearMemory(state) {
     ensure(state); state.memory = makeDefaultMemory(); state.learner = normalizeLearner(null); state.settings.memoryEnabled = false;
   }
-  const api = { SCHEMA, CONCEPTS, ERROR_LABELS, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
+  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
   root.ZWMemory = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
