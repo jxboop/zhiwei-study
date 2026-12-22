@@ -109,10 +109,10 @@
       if (ev.status !== 'accepted' || !['review_completed', 'difficulty_reported', 'mistake_observed', 'understanding_reported'].includes(ev.type)) continue;
       const isReview = ev.type === 'review_completed'; const isInd = isReview && ev.observation.result === 'good' && !ev.observation.hintUsed;
       for (const cid of ev.conceptIds || []) {
-        let c = byConcept.get(cid); if (!c) { c = { conceptId: cid, independent: 0, hinted: 0, failed: 0, reported: 0, lapses: 0, evidence: [], lastAt: 0, lastVerifiedAt: 0, verificationStreak: 0, lastResultAt: 0 }; byConcept.set(cid, c); }
+        let c = byConcept.get(cid); if (!c) { c = { conceptId: cid, independent: 0, hinted: 0, failed: 0, reported: 0, lapses: 0, evidence: [], lastAt: 0, lastVerifiedAt: 0, verificationStreak: 0, lastResultAt: 0, independentDays: [] }; byConcept.set(cid, c); }
         if (isReview) {
           if (isInd) c.independent++; else if (ev.observation.result === 'hard' || ev.observation.hintUsed) c.hinted++; else c.failed++;
-          if (isInd) { c.lastVerifiedAt = Math.max(c.lastVerifiedAt, Number(ev.occurredAt) || 0); c.verificationStreak += 1; }
+          if (isInd) { c.lastVerifiedAt = Math.max(c.lastVerifiedAt, Number(ev.occurredAt) || 0); c.verificationStreak += 1; const dk = localDayKey(ev.occurredAt); if (dk && !c.independentDays.includes(dk) && c.independentDays.length < 60) c.independentDays.push(dk); }
           else c.verificationStreak = 0;
           c.lastResultAt = Math.max(Number(c.lastResultAt) || 0, Number(ev.occurredAt) || 0);
           if (!isInd) c.lapses++; c.lastAt = Math.max(c.lastAt, ev.occurredAt || 0);
@@ -226,18 +226,26 @@
   }
   /** GPT 任务块 3.1：实时派生掌握时效。不写回原始证据、不因时间流逝直接判定遗忘。 */
   function evaluateConceptState(c, now = nowMs()) {
-    if (!c || !c.conceptId) return { effectiveState: 'unknown', effectiveLabel: '验证时间未知（不推测遗忘）', reviewDue: false, reviewReason: '', intervalDays: 0 };
+    if (!c || !c.conceptId) return { effectiveState: 'unknown', effectiveLabel: '验证时间未知（不推测遗忘）', stage: 'unknown', stageLabel: '未知', reviewDue: false, reviewReason: '', intervalDays: 0 };
     const last = Number(c.lastVerifiedAt) || 0; const streak = Number(c.verificationStreak) || 0;
     const failedRecent = (c.failed + c.hinted) > 0 && streak === 0;
+    // 五阶段知识状态机（GPT 3.0 架构 M2）：未知→接触→练习→独立→稳定；稳定需至少两次跨日独立正确
+    const days = Array.isArray(c.independentDays) ? c.independentDays : [];
+    let stage = 'unknown', stageLabel = '未知';
+    if ((c.independent || 0) >= 2 && days.length >= 2) { stage = 'stable'; stageLabel = '稳定'; }
+    else if ((c.independent || 0) >= 1 || streak >= 1) { stage = 'independent'; stageLabel = '独立'; }
+    else if ((c.failed || 0) + (c.hinted || 0) > 0) { stage = 'practicing'; stageLabel = '练习'; }
+    else if ((c.reported || 0) > 0 || (c.evidence && c.evidence.length) || (c.lapses || 0) > 0) { stage = 'learning'; stageLabel = '接触'; }
     if (!last) {
-      if (c.reported > 0 && c.independent === 0) return { effectiveState: 'needs_practice', effectiveLabel: c.statusLabel || '需要巩固', reviewDue: false, reviewReason: '', intervalDays: 0 };
-      return { effectiveState: (c.failed + c.hinted) > 0 ? (c.status || 'needs_practice') : 'unknown', effectiveLabel: (c.failed + c.hinted) > 0 ? (c.statusLabel || '需要巩固') : '验证时间未知（不推测遗忘）', reviewDue: false, reviewReason: c.failed + c.hinted > 0 ? '有未独立通过的复习证据' : '', intervalDays: 0 };
+      if (c.reported > 0 && c.independent === 0) return { effectiveState: 'needs_practice', effectiveLabel: c.statusLabel || '需要巩固', stage, stageLabel, reviewDue: false, reviewReason: '', intervalDays: 0 };
+      return { effectiveState: (c.failed + c.hinted) > 0 ? (c.status || 'needs_practice') : 'unknown', effectiveLabel: (c.failed + c.hinted) > 0 ? (c.statusLabel || '需要巩固') : '验证时间未知（不推测遗忘）', stage, stageLabel, reviewDue: false, reviewReason: c.failed + c.hinted > 0 ? '有未独立通过的复习证据' : '', intervalDays: 0 };
     }
     const intervalDays = streak >= 3 ? 30 : 14; const dueAt = last + intervalDays * 86400000; const reviewDue = now >= dueAt;
-    if (reviewDue) return { effectiveState: 'needs_review', effectiveLabel: '待重新验证', reviewDue: true, reviewReason: `上次独立答对 ` + Math.floor((now - last) / 86400000) + ` 天前，已超过 ${intervalDays} 天验证周期`, intervalDays, dueAt };
-    if (failedRecent) return { effectiveState: c.failed >= 2 ? 'needs_work' : 'needs_practice', effectiveLabel: c.failed >= 2 ? '反复困难，优先补' : '需要巩固', reviewDue: false, reviewReason: '最近一次复习未独立通过', intervalDays, dueAt };
-    return { effectiveState: 'stable', effectiveLabel: streak >= 3 ? '稳定掌握（连续 3 次独立验证）' : '近期独立验证通过', reviewDue: false, reviewReason: '', intervalDays, dueAt };
+    if (reviewDue) return { effectiveState: 'needs_review', effectiveLabel: '待重新验证', stage, stageLabel, reviewDue: true, reviewReason: `上次独立答对 ` + Math.floor((now - last) / 86400000) + ` 天前，已超过 ${intervalDays} 天验证周期`, intervalDays, dueAt };
+    if (failedRecent) return { effectiveState: c.failed >= 2 ? 'needs_work' : 'needs_practice', effectiveLabel: c.failed >= 2 ? '反复困难，优先补' : '需要巩固', stage, stageLabel, reviewDue: false, reviewReason: '最近一次复习未独立通过', intervalDays, dueAt };
+    return { effectiveState: 'stable', effectiveLabel: streak >= 3 ? '稳定掌握（连续 3 次独立验证）' : '近期独立验证通过', stage, stageLabel, reviewDue: false, reviewReason: '', intervalDays, dueAt };
   }
+  function localDayKey(at) { const d = new Date(Number(at) || 0); if (!Number.isFinite(d.getTime())) return ''; return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
   /** GPT 任务块 3.1 检索打分：仅当前命中概念及其直接前置知识，最多3个，同分按 conceptId 排序。 */
   function rankConcepts(state, query, now = nowMs()) {
     ensure(state); const direct = detectConcepts(query); if (!direct.length) return [];

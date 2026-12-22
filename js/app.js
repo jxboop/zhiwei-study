@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.11.0';
+  const APP_VERSION = '2.0.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -1034,6 +1034,14 @@
       raw.push(item);
     }
     // 完整历史永远保存在 IndexedDB；这里只构造「本轮发给模型的工作上下文」
+    // 原生畅聊：不注入系统提示、记忆背景、检查点摘要、渐进提示或压缩规则，原样发送对话消息（仅过滤错误占位）
+    if (conv.mode === 'chat') {
+      if (metaOut) {
+        const est = window.ZWContext ? window.ZWContext.estimateMessagesTokens(raw) : 0;
+        Object.assign(metaOut, { rawChat: true, estimatedTokens: est, fullTokens: est, savedTokens: 0, compressed: false, needsSummary: false, summarizeMessages: [] });
+      }
+      return raw.map((m) => ({ role: m.role, content: m.content || '', ...(m.images && m.images.length ? { images: m.images.map((img) => ({ ...img })) } : {}) }));
+    }
     let working = raw;
     if (window.ZWContext) {
       try {
@@ -1845,13 +1853,18 @@
   }
   function contextInfoFor(conv) {
     if (!conv || !window.ZWContext) return null;
+    if (conv.mode === 'chat') {
+      const msgs = (conv.messages || []).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error && (String(m.content || '').trim() || (m.role === 'user' && m.images && m.images.length)));
+      const est = window.ZWContext.estimateMessagesTokens(msgs);
+      return { meta: { rawChat: true, estimatedTokens: est, fullTokens: est, savedTokens: 0, compressed: false, needsSummary: false, droppedImages: 0, keptImageMessages: msgs.filter((m) => m.role === 'user' && m.images && m.images.length).length, summarizeMessages: [] } };
+    }
     try { return window.ZWContext.buildWorkingContext({ messages: conv.messages, contextSummary: conv.contextSummary }, { compress: D.settings.contextCompress !== false }); } catch (e) { return null; }
   }
   function contextChipHtml(conv) {
     const ctx = contextInfoFor(conv);
     if (!ctx) return '';
     const m = ctx.meta;
-    const label = conv.summaryStatus === 'generating' ? '正在生成摘要…' : (m.compressed ? '已压缩历史' : (m.needsSummary ? '长对话 · 待生成摘要' : '上下文'));
+    const label = m.rawChat ? '原生畅聊 · 原文直通' : (conv.summaryStatus === 'generating' ? '正在生成摘要…' : (m.compressed ? '已压缩历史' : (m.needsSummary ? '长对话 · 待生成摘要' : '上下文')));
     return '<button type="button" class="context-chip' + (m.compressed ? ' compressed' : '') + '" data-action="open-context-info" title="查看本轮发给模型的上下文与 token 估算（本地完整历史不变）">' + I('archive') + label + ' · 约 ' + formatTokenCount(m.estimatedTokens) + ' tokens</button>';
   }
   function openContextInfo() {
@@ -1891,7 +1904,7 @@
     };
     armWatchdog();
     try {
-      payload = await optimizeHistoryPayload(payload, stream);
+      if (conv.mode !== 'chat') payload = await optimizeHistoryPayload(payload, stream);
       throwIfCancelled(stream);
       stream.phase = 'encoding';
       const useJobs = !isClientMode() && Boolean(state.backend && state.backend.capabilities && state.backend.capabilities.jobs);
@@ -2245,7 +2258,7 @@
     const candidates = (D.memory.events || []).filter((e) => e.status === 'candidate');
     const episodes = (D.memory.episodes || []).slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const events = (D.memory.events || []).slice(-8).reverse();
-    const conceptCards = evaluated.length ? '<div class="memory-grid">' + evaluated.map((c) => '<article class="memory-card"><div class="memory-card-top"><b>' + esc(M.conceptLabel(c.conceptId)) + '</b><span class="memory-status ' + esc(c.evaluation.effectiveState) + '">' + esc(c.evaluation.effectiveLabel) + '</span></div><div class="memory-counts"><span>独立做对 ' + c.independent + '</span><span>提示后会 ' + c.hinted + '</span><span>不会 ' + c.failed + '</span>' + (c.reported ? '<span>主动困难 ' + c.reported + '</span>' : '') + '</div><small class="memory-meta">上次独立验证：' + (c.lastVerifiedAt ? esc(formatShortDate(c.lastVerifiedAt)) + ' · 连续 ' + (c.verificationStreak || 0) + ' 次' : '未知（不推测遗忘）') + (c.prerequisites && c.prerequisites.length ? ' · 前置：' + esc(c.prerequisites.map(M.conceptLabel).join('、')) : '') + '</small>' + (c.evaluation.reviewReason ? '<small class="memory-meta warn">' + esc(c.evaluation.reviewReason) + '</small>' : '') + '<ul class="memory-evidence">' + c.evidence.slice().reverse().map((e) => '<li>' + esc(formatShortDate(e.at)) + ' · ' + esc(e.result === 'good' && !e.hintUsed ? '独立做对' : (e.result === 'hard' || e.hintUsed ? '提示/解析后会' : '不会')) + (e.errorTag ? ' · ' + esc(M.ERROR_LABELS[e.errorTag] || e.errorTag) : '') + '</li>').join('') + '</ul></article>').join('') + '</div>'
+    const conceptCards = evaluated.length ? '<div class="memory-grid">' + evaluated.map((c) => '<article class="memory-card"><div class="memory-card-top"><b>' + esc(M.conceptLabel(c.conceptId)) + '</b><span class="memory-status ' + esc(c.evaluation.effectiveState) + '">' + esc(c.evaluation.effectiveLabel) + '</span></div><div class="memory-counts"><span>阶段：' + esc(c.evaluation.stageLabel) + '</span><span>独立做对 ' + c.independent + '</span><span>提示后会 ' + c.hinted + '</span><span>不会 ' + c.failed + '</span>' + (c.reported ? '<span>主动困难 ' + c.reported + '</span>' : '') + '</div><small class="memory-meta">上次独立验证：' + (c.lastVerifiedAt ? esc(formatShortDate(c.lastVerifiedAt)) + ' · 连续 ' + (c.verificationStreak || 0) + ' 次' : '未知（不推测遗忘）') + (c.prerequisites && c.prerequisites.length ? ' · 前置：' + esc(c.prerequisites.map(M.conceptLabel).join('、')) : '') + '</small>' + (c.evaluation.reviewReason ? '<small class="memory-meta warn">' + esc(c.evaluation.reviewReason) + '</small>' : '') + '<ul class="memory-evidence">' + c.evidence.slice().reverse().map((e) => '<li>' + esc(formatShortDate(e.at)) + ' · ' + esc(e.result === 'good' && !e.hintUsed ? '独立做对' : (e.result === 'hard' || e.hintUsed ? '提示/解析后会' : '不会')) + (e.errorTag ? ' · ' + esc(M.ERROR_LABELS[e.errorTag] || e.errorTag) : '') + '</li>').join('') + '</ul></article>').join('') + '</div>'
       : '<div class="memory-empty">还没有学习证据。完成错题复习并标注错因后，知微会按知识点汇总你的独立完成、提示后会、不会等真实记录；或点击上方「重新分析本地记录」。</div>';
     const dueHtml = dueConcepts.length ? '<div class="memory-due-list">' + dueConcepts.map((c) => '<div class="memory-due-row"><div><b>' + esc(M.conceptLabel(c.conceptId)) + '</b><small>' + esc(c.evaluation.reviewReason) + ' · 上次独立验证 ' + esc(formatShortDate(c.lastVerifiedAt)) + ' · 前置：' + esc((c.prerequisites || []).map(M.conceptLabel).join('、') || '无') + '（重新验证只进入学习对话，不会直接改掌握状态）</small></div><button type="button" class="btn tiny primary" data-action="revalidate-concept" data-id="' + esc(c.conceptId) + '">重新验证</button></div>').join('') + '</div>' : '';
     const patternHtml = patterns.length ? '<div class="memory-patterns">' + patterns.map((m) => '<div class="memory-pattern"><b>' + esc(m.label) + '</b><span>' + m.count + ' 次证据</span><small>涉及：' + esc(m.conceptIds.map(M.conceptLabel).join('、') || '未关联知识点') + '</small></div>').join('') + '</div>' : '<div class="memory-empty small">暂无重复错因模式（需要至少出现在复习记录中并选择错因）。</div>';
@@ -3631,7 +3644,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222l', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222m', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };

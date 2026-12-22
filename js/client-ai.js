@@ -169,7 +169,7 @@
 
   function buildMessages(mode, storedMessages) {
     const m = mode === 'chat' ? 'chat' : 'solve';
-    const out = [{ role: 'system', content: SYSTEM_PROMPTS[m] }];
+    const out = m === 'chat' ? [] : [{ role: 'system', content: SYSTEM_PROMPTS[m] }];
     for (const msg of storedMessages || []) {
       if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) continue;
       const content = String(msg.content || '').trim();
@@ -177,7 +177,7 @@
       if (!content && !imgs.length) continue;
       if (msg.role === 'assistant') out.push({ role: 'assistant', content });
       else if (!imgs.length) out.push({ role: 'user', content });
-      else out.push({ role: 'user', content: [{ type: 'text', text: content || DEFAULT_IMAGE_PROMPTS[m] }, ...imgs.map((i) => ({ type: 'image_url', image_url: { url: i.dataUrl, detail: 'auto' } }))] });
+      else { const parts = content ? [{ type: 'text', text: content }] : (m === 'chat' ? [] : [{ type: 'text', text: DEFAULT_IMAGE_PROMPTS[m] }]); out.push({ role: 'user', content: [...parts, ...imgs.map((i) => ({ type: 'image_url', image_url: { url: i.dataUrl, detail: 'auto' } }))] }); }
     }
     return out;
   }
