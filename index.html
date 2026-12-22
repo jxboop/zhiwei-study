@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-reading="normal">
+<head>
+  <meta charset="utf-8">
+  <title>知微 · 数学学习助手</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="知微：接入北辰 GPT-6.3 Astra 的数学学习助手。支持图片识题、分步推导、LaTeX 公式、畅聊答疑与错题回顾。">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f3f0e7">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="知微">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="./icons/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="./css/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#mainContent">跳到主要内容</a>
+  <div class="ambient" aria-hidden="true">
+    <div class="ambient-blob blob-one"></div>
+    <div class="ambient-blob blob-two"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <div class="app-shell" id="app">
+    <div class="sidebar-scrim" id="sidebarScrim" data-action="close-sidebar"></div>
+
+    <aside class="sidebar" id="sidebar" aria-label="知微导航">
+      <div class="brand-row">
+        <div class="brand">
+          <img class="brand-mark" src="./icons/favicon.svg" alt="" width="42" height="42">
+          <div class="brand-text">
+            <div class="brand-name">知微</div>
+            <div class="brand-sub">数学学习助手</div>
+          </div>
+        </div>
+        <button type="button" class="icon-btn mobile-only" data-action="close-sidebar" aria-label="关闭导航"><span data-icon="x"></span></button>
+      </div>
+
+      <button type="button" class="new-chat-btn" data-action="new-chat">
+        <span class="new-chat-icon" data-icon="plus"></span>
+        <span>新对话</span>
+        <kbd>Ctrl K</kbd>
+      </button>
+
+      <nav class="side-nav" aria-label="学习模式">
+        <button type="button" class="side-link" id="navSolve" data-action="mode" data-mode="solve">
+          <span class="side-icon"><span data-icon="pen"></span></span>
+          <span class="side-copy"><b>讲题</b><small>思路 · 步骤 · 验算</small></span>
+          <span class="side-arrow" data-icon="right"></span>
+        </button>
+        <button type="button" class="side-link" id="navChat" data-action="mode" data-mode="chat">
+          <span class="side-icon chat"><span data-icon="chat"></span></span>
+          <span class="side-copy"><b>畅聊</b><small>概念 · 方法 · 答疑</small></span>
+          <span class="side-arrow" data-icon="right"></span>
+        </button>
+        <button type="button" class="side-link" id="navNotes" data-action="page" data-page="notes">
+          <span class="side-icon amber"><span data-icon="bookmark"></span></span>
+          <span class="side-copy"><b>错题本</b><small>收下来，过几天再做</small></span>
+          <span class="nav-badge" id="notesBadge" hidden>0</span>
+        </button>
+      </nav>
+
+      <div class="history-block">
+        <div class="history-head">
+          <span>最近对话</span>
+          <span class="history-count" id="historyCount"></span>
+        </div>
+        <label class="history-search">
+          <span data-icon="search"></span>
+          <input type="search" id="historySearch" placeholder="搜索对话" aria-label="搜索对话" autocomplete="off">
+        </label>
+        <div class="history-list" id="historyList"></div>
+      </div>
+
+      <div class="sidebar-foot">
+        <div class="week-pulse" id="weekPulse"></div>
+        <button type="button" class="model-card" id="modelCard" data-action="open-settings" aria-label="打开模型与连接设置" title="模型与连接设置">
+          <span class="model-orb"><span class="status-dot" id="modelStatusDot" data-dot="warn"></span></span>
+          <span class="model-info">
+            <b id="modelName">GPT-6.3 Astra</b>
+            <small id="modelSub">正在读取连接状态…</small>
+          </span>
+          <span class="model-gear" data-icon="sliders"></span>
+        </button>
+        <p class="privacy-note"><span data-icon="lock"></span>本地保存 · 密钥不进入浏览器</p>
+      </div>
+    </aside>
+
+    <main class="main" id="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn menu-btn" data-action="open-sidebar" aria-label="打开导航"><span data-icon="menu"></span></button>
+          <div class="top-title">
+            <span class="top-kicker" id="topKicker">数学学习助手</span>
+            <h1 id="topTitle">新对话</h1>
+          </div>
+        </div>
+
+        <div class="mode-switch" role="group" aria-label="切换学习模式">
+          <button type="button" id="modeSolve" data-action="switch-mode" data-mode="solve"><span data-icon="pen"></span>讲题</button>
+          <button type="button" id="modeChat" data-action="switch-mode" data-mode="chat"><span data-icon="chat"></span>畅聊</button>
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" class="icon-btn" id="exportBtn" data-action="export-conversation" title="导出当前对话为 Markdown" aria-label="导出当前对话"><span data-icon="download"></span></button>
+          <button type="button" class="icon-btn" id="themeBtn" data-action="toggle-theme" title="切换深浅主题" aria-label="切换主题"></button>
+          <button type="button" class="icon-btn notes-top-btn" id="notesBtn" data-action="page" data-page="notes" title="错题本" aria-label="打开错题本"><span data-icon="bookmark"></span></button>
+          <button type="button" class="icon-btn" id="settingsBtn" data-action="open-settings" title="设置" aria-label="打开设置"><span data-icon="sliders"></span></button>
+        </div>
+      </header>
+
+      <div class="main-content" id="mainContent"></div>
+    </main>
+  </div>
+
+  <div id="modalLayer"></div>
+  <div id="dropOverlay" class="drop-overlay" aria-hidden="true">
+    <div class="drop-card">
+      <span class="drop-icon" data-icon="image"></span>
+      <b>松手，把题目交给知微</b>
+      <small>支持 PNG / JPG / WebP / GIF，每条消息最多 4 张</small>
+    </div>
+  </div>
+  <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden>
+  <input type="file" id="importInput" accept="application/json,.json" hidden>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <div id="boot" class="boot" aria-label="正在载入知微">
+    <div class="boot-mark"><img src="./icons/favicon.svg" alt="" width="64" height="64"></div>
+    <div class="boot-txt">正在整理书桌…</div>
+  </div>
+
+  <noscript><div class="noscript">知微需要启用 JavaScript 才能运行，请在浏览器设置中允许后刷新。</div></noscript>
+
+  <script src="./vendor/marked.umd.js"></script>
+  <script src="./vendor/purify.min.js"></script>
+  <script src="./vendor/katex/katex.min.js"></script>
+  <script src="./js/icons.js"></script>
+  <script src="./js/store.js"></script>
+  <script src="./js/markdown.js"></script>
+  <script src="./js/client-ai.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1956 @@
+/* ============================================================
+   知微 · 数学学习助手  —  交互层
+   参考「序时」的本地优先与轻量 PWA 理念；密钥只在本地服务端。
+   ============================================================ */
+(function () {
+  'use strict';
+
+  const I = window.I;
+  const Store = window.ZWStore;
+  const MD = window.ZWMarkdown;
+  const APP_VERSION = '1.0.0';
+  const esc = (v) => MD.escapeHtml(v);
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  let D = Store.makeDefaultState();
+  const state = {
+    page: 'chat',
+    backend: null,
+    backendError: '',
+    upstreamStatus: null,
+    historyQuery: '',
+    notesFilter: 'all',
+    notesQuery: '',
+    symbolsOpen: false,
+    autoScroll: true,
+    settingsBusy: false,
+    modal: null,
+    lightbox: null,
+  };
+
+  let activeStream = null;
+  const drafts = new Map();
+  let saveTimer = null;
+  let toastTimer = null;
+  const mediaDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+
+  const STARTERS = {
+    solve: [
+      { tag: '高等数学 · 极限', title: '等价无穷小别用错', preview: '求 tan x − sin x 除以 x³ 在 0 处的极限，说明每一步用了什么等价无穷小。', prompt: String.raw`求极限 $\lim\limits_{x\to 0}\frac{\tan x-\sin x}{x^3}$，并说明每一步用了什么等价无穷小。` },
+      { tag: '线性代数 · 特征值', title: '对称矩阵的对角化', preview: '求二阶对称矩阵的特征值与特征向量，并解释为什么可以对角化。', prompt: String.raw`设 $A=\begin{pmatrix}2&1\\1&2\end{pmatrix}$，求它的特征值与特征向量，并解释为什么可以对角化。` },
+      { tag: '概率统计 · 条件概率', title: '从“至少一个”入手', preview: '已知两地各自降雨和“至少一地降雨”的概率，求同时降雨与条件概率。', prompt: '甲、乙两地降雨的概率分别为 0.6 和 0.5，已知至少一地降雨的概率为 0.8。求两地同时降雨的概率；若已知甲地降雨，求乙地也降雨的概率。' },
+      { tag: '证明题 · 数列极限', title: '用 ε-N 语言写一次', preview: '用 ε-N 语言严格证明一个分式数列的极限是 2/3。', prompt: String.raw`用 $\varepsilon$-$N$ 语言证明：$\lim\limits_{n\to\infty}\frac{2n+1}{3n-2}=\frac{2}{3}$。` },
+    ],
+    chat: [
+      { tag: '概念直觉', title: '为什么一个发散、一个收敛？', preview: '调和级数与平方倒数和：先讲直觉，再给严格一点的解释。', prompt: String.raw`为什么调和级数 $\sum 1/n$ 发散，而 $\sum 1/n^2$ 收敛？先讲讲直觉，再给严格一点的解释。` },
+      { tag: '线代答疑', title: '特征向量到底在做什么', preview: '用几何直觉解释特征值与特征向量，再配一个二阶矩阵的例子。', prompt: '特征值和特征向量到底在“做什么”？能不能用几何直觉解释，再配一个二阶矩阵的例子？' },
+      { tag: '学习方法', title: '看懂答案 ≠ 自己会做', preview: '分析“看答案都懂、自己做就不会”的原因，给一个今晚能开始的练法。', prompt: '我复习数学时总是“看答案都懂，自己做就不会”。帮我分析原因，并给一个可以今晚就开始的练习方法。' },
+      { tag: '随手聊聊', title: '把刷题变成有反馈的练习', preview: '最近学数学有点没劲，聊聊怎样让刷题变成有反馈的练习。', prompt: '最近学数学有点没劲，陪我聊聊：怎样把“刷题”变成真正有反馈的练习？' },
+    ],
+  };
+
+  const FOLLOWUPS = {
+    solve: ['再讲细一点', '给我一道变式题', '只看关键步骤'],
+    chat: ['举个例子', '帮我自测一下', '换个角度解释'],
+  };
+
+  const SYMBOLS = [
+    ['分式', '\\frac{a}{b}'], ['根号', '\\sqrt{x}'], ['上标', 'x^{2}'], ['下标', 'x_{1}'],
+    ['积分', '\\int_{a}^{b} '], ['求和', '\\sum_{i=1}^{n} '], ['极限', '\\lim_{x\\to 0} '],
+    ['π', '\\pi '], ['θ', '\\theta '], ['≤', '\\le '], ['≥', '\\ge '], ['≠', '\\ne '],
+    ['∞', '\\infty '], ['矩阵', '\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}'],
+  ];
+
+  /* ---------------- 小工具 ---------------- */
+  function uid(prefix) { return Store.uid(prefix); }
+  function getConv(id) { return D.conversations.find((c) => c.id === id) || null; }
+  function getActiveConv() { return getConv(D.activeId); }
+  function getDraft(convId) {
+    if (!drafts.has(convId)) drafts.set(convId, { text: '', images: [] });
+    return drafts.get(convId);
+  }
+  function getActiveDraft() { return getDraft(ensureActiveConversation().id); }
+  function apiUrl(p) { return './api/' + String(p || '').replace(/^\/+/, ''); }
+  function isClientMode() { return Boolean(state.backend && state.backend.name === 'client'); }
+  function clientAi() { return window.ZWClientAI; }
+  function prettyModel(id) {
+    const s = String(id || 'gpt-6.3-astra');
+    return s === 'gpt-6.3-astra' ? 'GPT-6.3 Astra' : s;
+  }
+  function modeLabel(m) { return m === 'chat' ? '畅聊' : '讲题'; }
+  function pad2(n) { return String(n).padStart(2, '0'); }
+  function dayKey(ts) {
+    const d = new Date(ts);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+  function startOfDay(ts) { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); }
+  function formatClock(ts) { const d = new Date(ts); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+  function formatShortDate(ts) { const d = new Date(ts); return (d.getMonth() + 1) + '月' + d.getDate() + '日'; }
+  function formatFullDate(ts) { const d = new Date(ts); return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + formatClock(ts); }
+  function formatLatency(ms) {
+    if (!Number.isFinite(Number(ms)) || ms <= 0) return '';
+    return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(1) + ' s';
+  }
+  function historyGroup(ts) {
+    const diff = Math.round((startOfDay(Date.now()) - startOfDay(ts)) / 86400000);
+    if (diff <= 0) return '今天';
+    if (diff === 1) return '昨天';
+    if (diff <= 7) return '近 7 天';
+    return '更早';
+  }
+  function cleanTitle(text, mode, hasImages) {
+    let raw = String(text || '').replace(/```[\s\S]*?```/g, ' ');
+    raw = raw.replace(/\$\$[\s\S]*?\$\$/g, '…')
+      .replace(/\\\[[\s\S]*?\\\]/g, '…')
+      .replace(/\\\([\s\S]*?\\\)/g, '…')
+      .replace(/\$[^$\n]+\$/g, '…');
+    let t = raw.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/[#>*_`~]/g, ' ')
+      .replace(/\\[a-zA-Z]+/g, ' ')
+      .replace(/[{}^_]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/\s+([，。；：、！？,.!?])/g, '$1')
+      .replace(/…+/g, '…')
+      .replace(/^[\s，。；：、,.!?]+/g, '')
+      .trim();
+    if (t.replace(/[\s…，。；：、,.!?！？]/g, '').length < 2) t = '';
+    if (!t) t = (hasImages ? (mode === 'chat' ? '图片消息 · ' : '图片题 · ') : (mode === 'chat' ? '对话 · ' : '数学题 · ')) + formatShortDate(Date.now());
+    return t.length > 28 ? t.slice(0, 28) + '…' : t;
+  }
+  function sourceLabel(source) {
+    return { config: '本机设置', env: '环境变量', dsh: '本机 DSH 凭据', cloud: '云端密钥', browser: '本机浏览器', none: '未配置' }[source] || '未配置';
+  }
+  function keySourceSentence(source) {
+    return {
+      config: '当前使用本机保存的密钥（覆盖了环境变量 / DSH 凭据）',
+      dsh: '已自动复用本机 DSH 中保存的北辰 GPT 密钥',
+      env: '当前使用环境变量 BEICHEN_GPT_API_KEY',
+      cloud: '云端常开版：北辰 API Key 已保存在 Cloudflare 云端加密变量中',
+      browser: '纯前端模式：API Key 只保存在这台设备的浏览器 localStorage 中',
+      none: '还没有可用密钥，请粘贴北辰 API Key',
+    }[source] || '还没有可用密钥';
+  }
+  function showToast(msg, type) {
+    const el = $('#toast');
+    if (!el) return;
+    clearTimeout(toastTimer);
+    el.textContent = String(msg || '');
+    el.dataset.type = type || '';
+    el.classList.add('on');
+    toastTimer = setTimeout(() => el.classList.remove('on'), 2800);
+  }
+  function persistSoon(delay) {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      Store.saveNow(D).catch((err) => showToast(err.message || '保存失败', 'error'));
+    }, delay == null ? 180 : delay);
+  }
+  async function persistNow() {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    try { await Store.saveNow(D); return true; }
+    catch (err) { showToast(err.message || '保存失败', 'error'); return false; }
+  }
+
+  /* ---------------- 主题与阅读 ---------------- */
+  function resolvedTheme(pref) {
+    if (pref === 'light' || pref === 'dark') return pref;
+    return mediaDark && mediaDark.matches ? 'dark' : 'light';
+  }
+  function applyTheme(pref, opts) {
+    opts = opts || {};
+    const p = ['auto', 'light', 'dark'].includes(pref) ? pref : 'auto';
+    if (opts.persist !== false) {
+      D.settings.theme = p;
+      persistSoon();
+    }
+    const actual = resolvedTheme(p);
+    document.documentElement.dataset.theme = actual;
+    try { localStorage.setItem('zhiwei.theme', p); } catch (e) { /* ignore */ }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', actual === 'dark' ? '#0d1412' : '#f3f0e7');
+    updateThemeButtons();
+    updateThemeIcon();
+  }
+  function applyReading(level) {
+    const v = ['normal', 'comfortable', 'large'].includes(level) ? level : 'normal';
+    document.documentElement.dataset.reading = v;
+    updatePrefButtons();
+  }
+  function updateThemeIcon() {
+    const btn = $('#themeBtn');
+    if (!btn) return;
+    const dark = document.documentElement.dataset.theme === 'dark';
+    btn.innerHTML = I(dark ? 'sun' : 'moon');
+    btn.title = dark ? '切换到浅色' : '切换到深色';
+    btn.setAttribute('aria-label', btn.title);
+  }
+  function updateThemeButtons() {
+    $$('[data-action="set-theme"]').forEach((b) => b.classList.toggle('active', b.dataset.theme === D.settings.theme));
+  }
+  function updatePrefButtons() {
+    updateThemeButtons();
+    $$('[data-action="set-reading"]').forEach((b) => b.classList.toggle('active', b.dataset.reading === D.settings.reading));
+  }
+  if (mediaDark && mediaDark.addEventListener) {
+    mediaDark.addEventListener('change', () => { if (D.settings.theme === 'auto') applyTheme('auto', { persist: false }); });
+  }
+
+  /* ---------------- 后端连接与模型状态 ---------------- */
+  function enterClientMode() {
+    state.backend = {
+      ok: true, app: 'zhiwei', version: APP_VERSION, name: 'client',
+      config: clientAi().publicConfig(),
+      capabilities: { vision: true, streaming: true, math: true, client: true },
+    };
+    state.backendError = '';
+  }
+  async function refreshBackend() {
+    const atRoot = location.pathname === '/' || location.pathname === '/index.html';
+    const staticHost = location.protocol === 'file:' || /\.github\.io$/i.test(location.hostname) || !atRoot || /[?&]client=1(?:&|$)/.test(location.search);
+    if (!staticHost) {
+      let res = null;
+      try {
+        res = await fetch(apiUrl('health'), { cache: 'no-store' });
+      } catch (e) {
+        state.backend = null;
+        state.backendError = '无法连接本地服务，请确认知微正在运行。';
+        updateModelUI();
+        return null;
+      }
+      if (res.ok) {
+        try {
+          const data = await res.json();
+          if (data && data.app === 'zhiwei') {
+            state.backend = data;
+            state.backendError = '';
+            updateModelUI();
+            return state.backend;
+          }
+        } catch (e) { /* static host returned non-JSON (e.g. 404 page) */ }
+      }
+      if (res.status !== 404) {
+        // 有 HTTP 响应但不是知微服务：若为网关错误等，提示后端不可用而不是静默切换
+        if (res.status >= 500) {
+          state.backend = null;
+          state.backendError = '知微服务暂时不可用（HTTP ' + res.status + '）。';
+          updateModelUI();
+          return null;
+        }
+      }
+    }
+    enterClientMode();
+    updateModelUI();
+    return state.backend;
+  }
+  function modelStatus() {
+    const fallback = { model: 'gpt-6.3-astra', hasKey: false, keySource: 'none', keyHint: '' };
+    const cfg = state.backend && state.backend.config ? state.backend.config : fallback;
+    const name = prettyModel(cfg.model);
+    const isCloud = cfg.keySource === 'cloud' || (state.backend && state.backend.name === 'cloud');
+    if (!state.backend) return { dot: 'err', pill: '服务未连接', sub: '本地服务未连接', name, cfg };
+    if (!cfg.hasKey) return { dot: 'warn', pill: '待配置', sub: '尚未配置 API Key', name, cfg };
+    if (state.upstreamStatus && state.upstreamStatus.ok === false) {
+      return { dot: 'err', pill: '连接异常', sub: '连接异常 · 点此检查', name, cfg };
+    }
+    if (state.upstreamStatus && state.upstreamStatus.ok === true) {
+      return { dot: 'ok', pill: '已连接', sub: isCloud ? '云端常开 · 已连接' : '北辰 API · 已连接', name, cfg };
+    }
+    return { dot: 'ok', pill: '密钥就绪', sub: isCloud ? '云端常开 · 已就绪' : '北辰 API · 密钥已就绪', name, cfg };
+  }
+  function updateModelUI() {
+    const st = modelStatus();
+    const nameEl = $('#modelName');
+    const subEl = $('#modelSub');
+    const dot = $('#modelStatusDot');
+    if (nameEl) nameEl.textContent = st.name;
+    if (subEl) {
+      subEl.textContent = st.sub;
+      subEl.title = state.upstreamStatus && state.upstreamStatus.message ? state.upstreamStatus.message : '';
+    }
+    if (dot) dot.dataset.dot = st.dot;
+    const card = $('#modelCard');
+    if (card) card.dataset.dot = st.dot;
+  }
+  function preflightError() {
+    if (!state.backend) return '无法连接本地服务，请确认知微正在运行后刷新页面。';
+    if (!state.backend.config.hasKey) return '还没有配置北辰 API Key，请先完成连接设置。';
+    return '';
+  }
+
+  /* ---------------- 统计 ---------------- */
+  function getStats() {
+    const activeDays = new Set();
+    let todayCount = 0;
+    const today = dayKey(Date.now());
+    for (const c of D.conversations) {
+      for (const m of c.messages) {
+        if (m.role === 'user' && (m.content || (m.images && m.images.length))) activeDays.add(dayKey(m.createdAt));
+        if (m.role === 'assistant' && m.content && !m.error && dayKey(m.createdAt) === today) todayCount++;
+      }
+    }
+    let streak = 0;
+    let cursor = startOfDay(Date.now());
+    if (!activeDays.has(dayKey(cursor))) cursor -= 86400000;
+    while (activeDays.has(dayKey(cursor))) { streak++; cursor -= 86400000; }
+    return { activeDays, todayCount, streak };
+  }
+  function renderWeekPulse() {
+    const el = $('#weekPulse');
+    if (!el) return;
+    const stats = getStats();
+    const now = new Date();
+    const todayStart = startOfDay(now.getTime());
+    const names = ['日', '一', '二', '三', '四', '五', '六'];
+    let cells = '';
+    for (let i = 6; i >= 0; i--) {
+      const ts = todayStart - i * 86400000;
+      const d = new Date(ts);
+      const active = stats.activeDays.has(dayKey(ts));
+      cells += '<span class="week-day' + (active ? ' on' : '') + (i === 0 ? ' today' : '') + '" title="' + (d.getMonth() + 1) + '月' + d.getDate() + '日' + (active ? ' · 已学习' : '') + '"><i></i><em>' + names[d.getDay()] + '</em></span>';
+    }
+    el.innerHTML = '<div class="week-head"><span>近 7 天</span><small>' + (stats.todayCount ? '今日 ' + stats.todayCount + ' 轮' : '今天还没开始') +
+      (stats.streak ? ' · 连续 ' + stats.streak + ' 天' : '') + '</small></div><div class="week-days">' + cells + '</div>';
+  }
+
+  /* ---------------- 导航 / 顶栏 / 侧栏 ---------------- */
+  function renderTopbar() {
+    const conv = getActiveConv();
+    const stats = getStats();
+    const onNotes = state.page === 'notes';
+    const solveBtn = $('#modeSolve');
+    const chatBtn = $('#modeChat');
+    if (solveBtn) solveBtn.classList.toggle('active', !onNotes && conv && conv.mode === 'solve');
+    if (chatBtn) chatBtn.classList.toggle('active', !onNotes && conv && conv.mode === 'chat');
+    const titleEl = $('#topTitle');
+    const kickEl = $('#topKicker');
+    if (titleEl) titleEl.textContent = onNotes ? '错题本' : (conv && conv.messages.length ? conv.title : '新对话');
+    if (kickEl) kickEl.textContent = onNotes ? 'REVIEW · 错题回顾' : (conv ? modeLabel(conv.mode) + '模式 · ' + (stats.todayCount ? '今日已学 ' + stats.todayCount + ' 轮' : '随时开始') : '数学学习助手');
+    const exportBtn = $('#exportBtn');
+    if (exportBtn) exportBtn.hidden = onNotes || !conv || !conv.messages.some((m) => m.role === 'assistant' && m.content && !m.error);
+    const notesBtn = $('#notesBtn');
+    if (notesBtn) notesBtn.classList.toggle('active', onNotes);
+    updateThemeIcon();
+  }
+  function renderSidebar() {
+    const conv = getActiveConv();
+    const onNotes = state.page === 'notes';
+    const ns = $('#navSolve'), nc = $('#navChat'), nn = $('#navNotes');
+    if (ns) ns.classList.toggle('active', !onNotes && conv && conv.mode === 'solve');
+    if (nc) nc.classList.toggle('active', !onNotes && conv && conv.mode === 'chat');
+    if (nn) nn.classList.toggle('active', onNotes);
+    const due = D.notes.filter((n) => !n.mastered).length;
+    const badge = $('#notesBadge');
+    if (badge) {
+      badge.hidden = D.notes.length === 0;
+      badge.textContent = due > 0 ? String(due) : '✓';
+      badge.title = due > 0 ? '待复习 ' + due + ' 道' : '全部已掌握';
+      badge.classList.toggle('all-done', due === 0 && D.notes.length > 0);
+    }
+    renderWeekPulse();
+    updateModelUI();
+    renderHistory();
+  }
+  function renderHistory() {
+    const listEl = $('#historyList');
+    const countEl = $('#historyCount');
+    if (!listEl) return;
+    const q = state.historyQuery.trim().toLowerCase();
+    const all = D.conversations.filter((c) => c.messages.length > 0);
+    const filtered = all.filter((c) => {
+      if (!q) return true;
+      if (c.title.toLowerCase().includes(q)) return true;
+      return c.messages.some((m) => (m.content || '').toLowerCase().includes(q));
+    }).sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.updatedAt - a.updatedAt));
+    if (countEl) countEl.textContent = all.length ? (q ? filtered.length + '/' + all.length : String(all.length)) : '';
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="history-empty">' + I(all.length ? 'search' : 'chat') + '<p>' + (all.length ? '没有找到匹配的对话' : '还没有对话<br>从一道题开始吧') + '</p></div>';
+      return;
+    }
+    let html = '';
+    let lastGroup = '';
+    for (const c of filtered) {
+      const group = c.pinned ? '置顶' : historyGroup(c.updatedAt);
+      if (group !== lastGroup) {
+        html += '<div class="hist-group-title">' + group + '</div>';
+        lastGroup = group;
+      }
+      const lastMsg = c.messages[c.messages.length - 1];
+      let snippet = lastMsg ? (lastMsg.role === 'assistant' && lastMsg.error && !lastMsg.content ? '上次回答未完成' : MD.plainText(lastMsg.content || '')) : '';
+      if (!snippet && lastMsg && lastMsg.images && lastMsg.images.length) snippet = '[图片]';
+      if (snippet.length > 42) snippet = snippet.slice(0, 42) + '…';
+      const active = state.page === 'chat' && c.id === D.activeId;
+      html += '<div class="hist-row' + (active ? ' active' : '') + (c.pinned ? ' pinned' : '') + '" data-conv-id="' + esc(c.id) + '">' +
+        '<button type="button" class="hist-main" data-action="open-conv" data-id="' + esc(c.id) + '" title="' + esc(c.title) + '">' +
+        '<span class="hist-mode">' + I(c.mode === 'chat' ? 'chat' : 'pen') + '</span>' +
+        '<span class="hist-text"><span class="hist-title">' + esc(c.title) + '</span><span class="hist-snippet">' + esc(snippet || '空白对话') + '</span></span>' +
+        '</button>' +
+        '<div class="hist-actions">' +
+        '<button type="button" data-action="toggle-pin" data-id="' + esc(c.id) + '" class="' + (c.pinned ? 'on' : '') + '" title="' + (c.pinned ? '取消置顶' : '置顶') + '" aria-label="' + (c.pinned ? '取消置顶' : '置顶') + '">' + I('pin') + '</button>' +
+        '<button type="button" data-action="delete-conv" data-id="' + esc(c.id) + '" title="删除对话" aria-label="删除对话">' + I('trash') + '</button>' +
+        '</div></div>';
+    }
+    listEl.innerHTML = html;
+  }
+  function closeSidebar() {
+    document.body.classList.remove('sidebar-open');
+  }
+  function openSidebar() {
+    document.body.classList.add('sidebar-open');
+    const sb = $('#sidebar');
+    if (sb && window.matchMedia('(max-width: 899px)').matches) {
+      const focusable = sb.querySelector('button, input');
+      if (focusable) setTimeout(() => focusable.focus(), 60);
+    }
+  }
+  function ensureActiveConversation() {
+    let conv = getConv(D.activeId);
+    if (!conv) {
+      conv = {
+        id: uid('conv'), title: '新对话', mode: D.settings.mode === 'chat' ? 'chat' : 'solve',
+        pinned: false, createdAt: Date.now(), updatedAt: Date.now(), messages: [],
+      };
+      D.conversations.unshift(conv);
+      D.activeId = conv.id;
+      persistSoon();
+    }
+    return conv;
+  }
+  function pruneOtherEmpties(keepId) {
+    D.conversations = D.conversations.filter((c) => c.messages.length > 0 || c.id === keepId);
+  }
+  function renderAll() {
+    ensureActiveConversation();
+    renderTopbar();
+    renderSidebar();
+    renderMain();
+  }
+  function renderMain() {
+    if (state.page === 'notes') renderNotesPage();
+    else renderChatPage();
+  }
+  function focusComposer() {
+    if (!window.matchMedia('(min-width: 900px)').matches) return;
+    const ta = $('#composer');
+    if (ta) ta.focus();
+  }
+  function startNewChat(mode, opts) {
+    opts = opts || {};
+    if (activeStream) activeStream.controller.abort();
+    closeSidebar();
+    D.conversations = D.conversations.filter((c) => c.messages.length > 0);
+    const m = mode === 'chat' ? 'chat' : 'solve';
+    const conv = {
+      id: uid('conv'), title: '新对话', mode: m, pinned: false,
+      createdAt: Date.now(), updatedAt: Date.now(), messages: [],
+    };
+    D.conversations.unshift(conv);
+    D.activeId = conv.id;
+    D.settings.mode = m;
+    state.page = 'chat';
+    state.autoScroll = true;
+    state.symbolsOpen = false;
+    persistSoon();
+    renderAll();
+    if (!opts.skipFocus) focusComposer();
+  }
+  function requestMode(mode) {
+    const m = mode === 'chat' ? 'chat' : 'solve';
+    const cur = getActiveConv();
+    if (state.page === 'chat' && cur && cur.mode === m) {
+      closeSidebar();
+      focusComposer();
+      return;
+    }
+    if (activeStream) activeStream.controller.abort();
+    closeSidebar();
+    if (state.page === 'chat' && cur && cur.messages.length === 0) {
+      cur.mode = m;
+      cur.updatedAt = Date.now();
+      D.settings.mode = m;
+      persistSoon();
+      renderAll();
+      focusComposer();
+      return;
+    }
+    startNewChat(m, { skipFocus: false });
+  }
+  function openPage(page) {
+    closeSidebar();
+    state.page = page === 'notes' ? 'notes' : 'chat';
+    state.notesFilter = state.notesFilter || 'all';
+    renderAll();
+    const np = $('.notes-page');
+    if (np) np.scrollTop = 0;
+  }
+  function switchConversation(id) {
+    const conv = getConv(id);
+    if (!conv) return;
+    if (activeStream) activeStream.controller.abort();
+    closeSidebar();
+    D.activeId = conv.id;
+    D.settings.mode = conv.mode;
+    state.page = 'chat';
+    state.autoScroll = true;
+    state.symbolsOpen = false;
+    persistSoon();
+    renderAll();
+  }
+
+  /* ---------------- 空状态 ---------------- */
+  function renderEmptyState(conv) {
+    const formula = MD.renderMarkdown(String.raw`$$\int_0^1 x^2\,dx=\frac{1}{3}$$`);
+    const cards = STARTERS[conv.mode].map((s) =>
+      '<button type="button" class="starter-card" data-action="use-starter" data-text="' + esc(s.prompt) + '">' +
+      '<span class="starter-top"><span class="starter-tag">' + esc(s.tag) + '</span>' + I('arrowRight') + '</span>' +
+      '<strong>' + esc(s.title) + '</strong>' +
+      '<span class="starter-preview">' + esc(s.preview) + '</span>' +
+      '</button>'
+    ).join('');
+    return '<div class="empty-state">' +
+      '<section class="hero-card">' +
+      '<div class="hero-copy">' +
+      '<div class="hero-eyebrow"><span class="eyebrow-dot"></span>你的 AI 数学学习搭子 · GPT-6.3 Astra</div>' +
+      '<h2>把每一步，<em>算明白。</em></h2>' +
+      '<p>拍下题目，或者把文字贴进来。知微先读懂条件，再把思路、推导和验算一步一步讲清楚。</p>' +
+      '<div class="hero-tags"><span>' + I('image') + '图片识题</span><span>' + I('pen') + '分步推导</span><span>' + I('bookmark') + '错题回顾</span></div>' +
+      '</div>' +
+      '<div class="hero-art" aria-hidden="true"><div class="hero-orbit orbit-a"></div><div class="hero-orbit orbit-b"></div><div class="hero-formula">' + formula + '</div><span class="hero-art-note">每一步，都有来处</span></div>' +
+      '</section>' +
+      '<div class="mode-cards">' +
+      '<button type="button" class="mode-card' + (conv.mode === 'solve' ? ' active' : '') + '" data-action="set-mode" data-mode="solve">' +
+      '<span class="mode-icon">' + I('pen') + '</span><span class="mode-copy"><b>讲题模式</b><span>思路 · 完整步骤 · 验算与易错点</span></span><span class="mode-check">' + (conv.mode === 'solve' ? I('check') : '') + '</span></button>' +
+      '<button type="button" class="mode-card' + (conv.mode === 'chat' ? ' active' : '') + '" data-action="set-mode" data-mode="chat">' +
+      '<span class="mode-icon chat">' + I('chat') + '</span><span class="mode-copy"><b>畅聊模式</b><span>概念 · 学习方法 · 像搭子一样聊</span></span><span class="mode-check">' + (conv.mode === 'chat' ? I('check') : '') + '</span></button>' +
+      '</div>' +
+      '<div class="starter-head"><span>' + (conv.mode === 'solve' ? '从一道题开始' : '从一个好奇的问题开始') + '</span><small>点击填入输入框，可以再修改</small></div>' +
+      '<div class="starter-grid">' + cards + '</div>' +
+      '</div>';
+  }
+
+  /* ---------------- 消息渲染 ---------------- */
+  function renderUserMessage(m) {
+    const imgs = m.images && m.images.length
+      ? '<div class="msg-images count-' + Math.min(4, m.images.length) + '">' + m.images.map((img, idx) =>
+        '<button type="button" class="msg-image" data-action="preview-msg-image" data-msg-id="' + esc(m.id) + '" data-index="' + idx + '" aria-label="查看图片 ' + (idx + 1) + '"><img src="' + esc(img.dataUrl) + '" alt="' + esc(img.name || '题目图片') + '" loading="lazy"></button>'
+      ).join('') + '</div>'
+      : '';
+    const text = m.content ? '<div class="bubble-user markdown">' + MD.renderMarkdown(m.content) + '</div>' : '';
+    return '<article class="msg msg-user" data-msg-id="' + esc(m.id) + '"><div class="msg-user-wrap">' + imgs + text +
+      '<time class="msg-time">' + formatClock(m.createdAt) + '</time></div></article>';
+  }
+  function renderReasoningBox(reasoning, streaming, hasContent) {
+    if (!reasoning) return '';
+    return '<details class="reasoning-box"' + (streaming && !hasContent ? ' open' : '') + '><summary>' + I('bulb') +
+      '<span class="r-label">' + (streaming && !hasContent ? '正在思考…' : '思考过程') + '</span><span class="r-hint">' + (streaming && !hasContent ? '' : '展开查看') + '</span></summary>' +
+      '<div class="reasoning-body markdown">' + MD.renderMarkdown(reasoning) + '</div></details>';
+  }
+  function renderErrorCard(m, isLast) {
+    if (!m.error) return '';
+    const settingsBtn = '<button type="button" class="btn tiny ghost" data-action="open-settings">' + I('sliders') + '检查设置</button>';
+    const retryBtn = isLast ? '<button type="button" class="btn tiny primary" data-action="regenerate" data-msg-id="' + esc(m.id) + '">' + I('refresh') + '重试</button>' : '';
+    return '<div class="error-card"><span class="error-icon">' + I('alert') + '</span><div class="error-copy"><b>这次没有答上来</b><p>' + esc(m.error) + '</p></div><div class="error-actions">' + retryBtn + settingsBtn + '</div></div>';
+  }
+  function renderFollowups(mode) {
+    return '<div class="followups"><span class="followup-label">' + I('spark') + '接着问</span>' + (FOLLOWUPS[mode] || FOLLOWUPS.solve).map((t) =>
+      '<button type="button" class="followup-chip" data-action="followup" data-text="' + esc(t) + '">' + esc(t) + '</button>'
+    ).join('') + '</div>';
+  }
+  function renderAssistantMessage(conv, m, isLast, streaming) {
+    const hasContent = Boolean(m.content);
+    const saved = D.notes.some((n) => n.sourceMsgId === m.id);
+    const body = hasContent ? MD.renderMarkdown(m.content) : '';
+    const reasoningHtml = renderReasoningBox(m.reasoning || '', streaming, hasContent);
+    let foot = '';
+    if (streaming) {
+      foot = '<div class="assistant-foot streaming-foot"><span class="stream-status"><i></i>' + (conv.mode === 'solve' ? '正在理清思路，推导中' : '正在组织回答') + '</span></div>';
+    } else if (hasContent) {
+      const metaParts = [prettyModel(m.model || (state.backend && state.backend.config.model) || 'gpt-6.3-astra')];
+      if (m.latencyMs) metaParts.push(formatLatency(m.latencyMs));
+      if (m.usage && m.usage.total_tokens) metaParts.push(Number(m.usage.total_tokens).toLocaleString('zh-CN') + ' tokens');
+      metaParts.push(formatClock(m.createdAt));
+      const retry = isLast && !m.error ? '<button type="button" data-action="regenerate" data-msg-id="' + esc(m.id) + '" title="重新生成回答">' + I('refresh') + '<span>重试</span></button>' : '';
+      foot = '<div class="assistant-foot"><span class="assistant-meta">' + esc(metaParts.join(' · ')) + '</span><div class="msg-actions">' +
+        '<button type="button" data-action="copy-msg" data-msg-id="' + esc(m.id) + '" title="复制回答">' + I('copy') + '<span>复制</span></button>' +
+        '<button type="button" data-action="save-note" data-msg-id="' + esc(m.id) + '" class="' + (saved ? 'saved' : '') + '" title="' + (saved ? '移出错题本' : '收入错题本') + '">' + I('bookmark') + '<span>' + (saved ? '已收藏' : '错题本') + '</span></button>' +
+        retry + '</div></div>';
+      if (m.finishReason === 'length') foot += '<div class="msg-note">' + I('info') + '达到模型自身的输出长度限制，回答可能还没写完；可以发送「继续」让它接着写。</div>';
+      if (m.stopped) foot += '<div class="msg-note">' + I('info') + '已停止生成，保留当前内容。</div>';
+      if (isLast && !m.error && !m.stopped) foot += renderFollowups(conv.mode);
+    } else if (!m.error && !streaming) {
+      foot = '<div class="assistant-foot"><span class="assistant-meta">' + formatClock(m.createdAt) + '</span></div>';
+    }
+    return '<article class="msg msg-assistant' + (streaming ? ' streaming' : '') + '" data-msg-id="' + esc(m.id) + '">' +
+      '<div class="assistant-avatar" aria-hidden="true"><img src="./icons/favicon.svg" alt=""></div>' +
+      '<div class="assistant-main">' +
+      '<div class="assistant-head"><span class="assistant-name">知微</span><span class="assistant-tag">' + (conv.mode === 'solve' ? '讲题' : '畅聊') + '</span></div>' +
+      '<div class="reasoning-slot">' + reasoningHtml + '</div>' +
+      '<div class="md-body markdown' + (!hasContent ? ' is-pending' : '') + '">' + (hasContent ? body : (streaming && !m.reasoning ? '<div class="typing-indicator"><span></span><span></span><span></span><em>' + (conv.mode === 'solve' ? '正在读题、理清思路' : '知微正在想') + '</em></div>' : '')) + '</div>' +
+      '<div class="msg-error-slot">' + (m.error ? renderErrorCard(m, isLast) : '') + '</div>' +
+      '<div class="assistant-foot-slot">' + foot + '</div>' +
+      '</div></article>';
+  }
+  function renderThread(conv) {
+    const lastIdx = conv.messages.length - 1;
+    return '<div class="thread">' + conv.messages.map((m, idx) => {
+      if (m.role === 'user') return renderUserMessage(m);
+      const streaming = Boolean(activeStream && activeStream.msgId === m.id);
+      return renderAssistantMessage(conv, m, idx === lastIdx, streaming);
+    }).join('') + '</div><div class="thread-tail" aria-hidden="true"></div>';
+  }
+
+  /* ---------------- 输入区 ---------------- */
+  function pendingImagesHtml(draft) {
+    if (!draft.images.length) return '';
+    return draft.images.map((img) => {
+      if (img.loading) {
+        return '<div class="pending-thumb loading" title="正在处理图片"><span class="mini-spinner"></span><button type="button" class="thumb-remove" data-action="remove-draft-image" data-img-id="' + esc(img.id) + '" aria-label="取消这张图片">' + I('x') + '</button></div>';
+      }
+      return '<div class="pending-thumb"><button type="button" class="thumb-preview" data-action="preview-draft-image" data-img-id="' + esc(img.id) + '" aria-label="查看图片"><img src="' + esc(img.dataUrl) + '" alt="' + esc(img.name || '图片') + '"></button><button type="button" class="thumb-remove" data-action="remove-draft-image" data-img-id="' + esc(img.id) + '" aria-label="移除图片">' + I('x') + '</button></div>';
+    }).join('');
+  }
+  function symbolPaletteHtml() {
+    return SYMBOLS.map((s) => '<button type="button" class="symbol-chip" data-action="insert-symbol" data-insert="' + esc(s[1]) + '" title="' + esc(s[1]) + '">' + esc(s[0]) + '</button>').join('');
+  }
+  function renderComposer(conv, draft) {
+    const hasLoading = draft.images.some((i) => i.loading);
+    const canSend = !activeStream && !hasLoading && (draft.text.trim().length > 0 || draft.images.some((i) => !i.loading));
+    const btnAction = activeStream ? 'stop' : 'send';
+    const btnIcon = activeStream ? I('stop') : I('arrowUp');
+    const btnDisabled = activeStream ? '' : (canSend ? '' : ' disabled');
+    const placeholder = conv.mode === 'solve'
+      ? '输入或粘贴数学题，也可以直接添加题目图片…'
+      : '想聊什么？学习困惑、概念问题，或者随便聊聊…';
+    return '<div class="composer-shell" id="composerShell">' +
+      '<div class="pending-images" id="pendingImages"' + (draft.images.length ? '' : ' hidden') + '>' + pendingImagesHtml(draft) + '</div>' +
+      '<textarea id="composer" rows="1" placeholder="' + esc(placeholder) + '" aria-label="输入消息" spellcheck="false">' + esc(draft.text) + '</textarea>' +
+      '<div class="composer-tools">' +
+      '<div class="composer-left">' +
+      '<button type="button" class="tool-btn" data-action="attach-image" title="添加题目图片（最多 4 张）">' + I('image') + '<span>图片</span></button>' +
+      '<button type="button" class="tool-btn" id="symbolToggle" data-action="toggle-symbols" aria-expanded="' + (state.symbolsOpen ? 'true' : 'false') + '">' + I('calculator') + '<span>数学符号</span></button>' +
+      '</div>' +
+      '<div class="composer-right">' +
+      '<span class="composer-hint"><kbd>Enter</kbd> 发送 <span class="dot-sep">·</span> <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</span>' +
+      '<button type="button" class="send-btn' + (activeStream ? ' is-stop' : '') + '" id="sendBtn" data-action="' + btnAction + '" aria-label="' + (activeStream ? '停止生成' : '发送') + '" title="' + (activeStream ? '停止生成' : (hasLoading ? '图片处理中…' : '发送')) + '"' + btnDisabled + '>' + btnIcon + '</button>' +
+      '</div></div>' +
+      '<div class="symbol-palette" id="symbolPalette"' + (state.symbolsOpen ? '' : ' hidden') + '><span class="symbol-tip">点一下插入 LaTeX：</span>' + symbolPaletteHtml() + '</div>' +
+      '</div>' +
+      '<div class="composer-foot"><span>' + (activeStream ? '正在生成，可随时停止' : '回答由 AI 生成，重要结论请自行验算') + '</span><span class="composer-secure">' + I('lock') + '密钥只在本机</span></div>';
+  }
+  function autosize(ta) {
+    if (!ta) return;
+    ta.style.height = 'auto';
+    const max = 200;
+    const h = Math.min(max, Math.max(46, ta.scrollHeight));
+    ta.style.height = h + 'px';
+    ta.style.overflowY = ta.scrollHeight > max ? 'auto' : 'hidden';
+  }
+  function refreshPendingUI() {
+    const conv = getActiveConv();
+    if (!conv) return;
+    const draft = getDraft(conv.id);
+    const el = $('#pendingImages');
+    if (el) {
+      el.innerHTML = pendingImagesHtml(draft);
+      el.hidden = draft.images.length === 0;
+    }
+    refreshSendButton();
+  }
+  function refreshSendButton() {
+    const btn = $('#sendBtn');
+    if (!btn) return;
+    const conv = getActiveConv();
+    if (!conv) return;
+    const draft = getDraft(conv.id);
+    if (activeStream) {
+      btn.dataset.action = 'stop';
+      btn.innerHTML = I('stop');
+      btn.disabled = false;
+      btn.classList.add('is-stop');
+      btn.setAttribute('aria-label', '停止生成');
+      btn.title = '停止生成';
+      return;
+    }
+    const hasLoading = draft.images.some((i) => i.loading);
+    const ready = draft.text.trim().length > 0 || draft.images.some((i) => !i.loading);
+    btn.dataset.action = 'send';
+    btn.innerHTML = I('arrowUp');
+    btn.classList.remove('is-stop');
+    btn.disabled = hasLoading || !ready;
+    btn.title = hasLoading ? '图片处理中…' : '发送 (Enter)';
+    btn.setAttribute('aria-label', '发送');
+  }
+  function mountChat(hasMsgs) {
+    const scroll = $('#chatScroll');
+    if (scroll) {
+      scroll.addEventListener('scroll', () => {
+        state.autoScroll = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140;
+      }, { passive: true });
+      if (hasMsgs) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
+    }
+    const ta = $('#composer');
+    if (ta) autosize(ta);
+    MD.enhance($('#mainContent'));
+    refreshPendingUI();
+    refreshSendButton();
+  }
+  function renderChatPage() {
+    const conv = ensureActiveConversation();
+    const draft = getDraft(conv.id);
+    const hasMsgs = conv.messages.length > 0;
+    const main = $('#mainContent');
+    if (!main) return;
+    main.innerHTML = '<div class="chat-page"><div class="chat-scroll" id="chatScroll" tabindex="-1">' +
+      (hasMsgs ? renderThread(conv) : renderEmptyState(conv)) +
+      '</div><div class="composer-area" id="composerArea">' + renderComposer(conv, draft) + '</div></div>';
+    mountChat(hasMsgs);
+  }
+
+  /* ---------------- 图片处理 ---------------- */
+  const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif', 'image/bmp'];
+  function loadImageElement(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('这张图片打不开，请换一张图片。'));
+      img.src = url;
+    });
+  }
+  async function prepareImageFile(file) {
+    const name = file && file.name ? file.name : '图片';
+    const type = String((file && file.type) || '').toLowerCase();
+    if (type === 'image/heic' || type === 'image/heif' || /\.(heic|heif)$/i.test(name)) {
+      throw new Error('暂不支持 HEIC，请用截图或转成 JPG / PNG 后再添加。');
+    }
+    if (!ALLOWED_IMAGE_TYPES.includes(type)) {
+      throw new Error('只支持 PNG、JPG、WebP、GIF 或 BMP 图片。');
+    }
+    if (file.size > 25 * 1024 * 1024) throw new Error('单张图片不能超过 25MB。');
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await loadImageElement(url);
+      const w0 = img.naturalWidth;
+      const h0 = img.naturalHeight;
+      if (!w0 || !h0) throw new Error('图片尺寸无效。');
+      let cw = w0, ch = h0;
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(cw, ch));
+      cw = Math.max(1, Math.round(cw * scale));
+      ch = Math.max(1, Math.round(ch * scale));
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('当前浏览器无法处理图片。');
+      let dataUrl = '';
+      let quality = 0.88;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        canvas.width = cw;
+        canvas.height = ch;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, 0, cw, ch);
+        dataUrl = canvas.toDataURL('image/jpeg', quality);
+        if (dataUrl.length <= 1100000) break;
+        if (attempt === 0) { cw = Math.max(400, Math.round(cw * 0.82)); ch = Math.max(400, Math.round(ch * 0.82)); quality = 0.82; }
+        else { cw = Math.max(320, Math.round(cw * 0.8)); ch = Math.max(320, Math.round(ch * 0.8)); quality = 0.75; }
+      }
+      if (!dataUrl || dataUrl.length > 3800000) throw new Error('图片压缩后仍然太大，请裁剪后再试。');
+      return { id: uid('img'), name, dataUrl, width: cw, height: ch };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  function addImageFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    if (state.page !== 'chat') return;
+    const conv = getActiveConv();
+    if (!conv) return;
+    const draft = getDraft(conv.id);
+    const slots = 4 - draft.images.length;
+    if (slots <= 0) { showToast('每条消息最多添加 4 张图片。'); return; }
+    const accepted = files.slice(0, slots);
+    if (files.length > slots) showToast('每条消息最多 4 张图片，多余的已忽略。');
+    const items = [];
+    for (const file of accepted) {
+      const id = uid('img');
+      draft.images.push({ id, name: file && file.name ? file.name : '图片', loading: true });
+      items.push({ id, file });
+    }
+    state.autoScroll = true;
+    if (state.page === 'chat' && D.activeId === conv.id) refreshPendingUI();
+    items.forEach(({ id, file }) => {
+      prepareImageFile(file).then((img) => {
+        const idx = draft.images.findIndex((x) => x.id === id);
+        if (idx < 0) return;
+        draft.images[idx] = img;
+        if (state.page === 'chat' && D.activeId === conv.id) refreshPendingUI();
+      }).catch((err) => {
+        const idx = draft.images.findIndex((x) => x.id === id);
+        if (idx >= 0) draft.images.splice(idx, 1);
+        showToast((file && file.name ? file.name + '：' : '') + (err.message || '图片处理失败，请换一张。'), 'error');
+        if (state.page === 'chat' && D.activeId === conv.id) refreshPendingUI();
+      });
+    });
+  }
+  function removeDraftImage(imgId) {
+    const draft = getActiveDraft();
+    draft.images = draft.images.filter((x) => x.id !== imgId);
+    refreshPendingUI();
+  }
+  function insertAtCursor(snippet) {
+    const ta = $('#composer');
+    if (!ta) return;
+    const conv = getActiveConv();
+    if (!conv) return;
+    const draft = getDraft(conv.id);
+    const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
+    const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : start;
+    ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+    const pos = start + snippet.length;
+    draft.text = ta.value;
+    ta.focus();
+    try { ta.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+    autosize(ta);
+    refreshSendButton();
+  }
+
+  /* ---------------- 发送与流式回答 ---------------- */
+  function buildHistoryPayload(conv, excludeId) {
+    const src = conv.messages.filter((m) => m.id !== excludeId && (m.role === 'user' || m.role === 'assistant') && !m.error);
+    const out = [];
+    for (const m of src) {
+      const item = { role: m.role, content: m.content || '' };
+      if (m.role === 'user' && m.images && m.images.length) {
+        item.images = m.images.map((img) => ({ dataUrl: img.dataUrl }));
+      }
+      if (!item.content.trim() && !(item.images && item.images.length)) continue;
+      out.push(item);
+    }
+    while (out.length > 1 && out[0].role !== 'user') out.shift();
+    return out;
+  }
+  function submitMessage(textOverride, opts) {
+    opts = opts || {};
+    if (activeStream) { showToast('正在生成中，请稍候，或先点停止。'); return; }
+    if (state.page !== 'chat') { state.page = 'chat'; renderAll(); }
+    const conv = ensureActiveConversation();
+    const pre = preflightError();
+    if (pre) {
+      showToast(pre, 'error');
+      if (state.backend && state.backend.config && !state.backend.config.hasKey) openSettingsModal();
+      return;
+    }
+    const draft = getDraft(conv.id);
+    if (draft.images.some((i) => i.loading) && textOverride == null) {
+      showToast('图片还在处理中，稍等一下再发送。');
+      return;
+    }
+    const isOverride = textOverride != null;
+    const text = String(isOverride ? textOverride : draft.text).trim();
+    let images;
+    if (opts.imagesOverride) images = opts.imagesOverride.map((img) => ({ id: img.id || uid('img'), name: img.name || '题目图片', dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0 })).filter((img) => /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(img.dataUrl)).slice(0, 4);
+    else images = isOverride ? [] : draft.images.filter((i) => !i.loading).map((img) => ({ id: img.id, name: img.name, dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0 }));
+    if (!text && !images.length) {
+      showToast(conv.mode === 'solve' ? '先输入题目，或添加一张题目图片。' : '想聊点什么？输入文字或添加图片。');
+      const ta = $('#composer'); if (ta) ta.focus();
+      return;
+    }
+    if (!isOverride) { draft.text = ''; draft.images = []; }
+    const now = Date.now();
+    const isFirst = conv.messages.length === 0;
+    if (isFirst) {
+      conv.title = opts.title || cleanTitle(text, conv.mode, images.length > 0);
+      conv.createdAt = now;
+    }
+    conv.updatedAt = now;
+    const userMsg = { id: uid('msg'), role: 'user', content: text, createdAt: now };
+    if (images.length) userMsg.images = images;
+    conv.messages.push(userMsg);
+    D.settings.mode = conv.mode;
+    D.activeId = conv.id;
+    renderAssistantStart(conv);
+  }
+  function renderAssistantStart(conv) {
+    const now = Date.now();
+    const assistant = {
+      id: uid('msg'), role: 'assistant', content: '', createdAt: now,
+      model: state.backend && state.backend.config ? state.backend.config.model : 'gpt-6.3-astra',
+    };
+    conv.messages.push(assistant);
+    conv.updatedAt = now;
+    const payload = buildHistoryPayload(conv, assistant.id);
+    const controller = new AbortController();
+    const stream = { convId: conv.id, msgId: assistant.id, controller, conv, assistant, paintScheduled: false, done: null };
+    activeStream = stream;
+    state.autoScroll = true;
+    state.symbolsOpen = false;
+    persistSoon();
+    renderTopbar();
+    renderSidebar();
+    renderChatPage();
+    runStream(stream, payload);
+  }
+  function scheduleStreamPaint(stream) {
+    if (stream.paintScheduled || document.hidden) return;
+    stream.paintScheduled = true;
+    stream.rafId = requestAnimationFrame(() => {
+      stream.paintScheduled = false;
+      stream.rafId = 0;
+      paintStream(stream);
+    });
+  }
+  function paintStream(stream) {
+    if (state.page !== 'chat' || D.activeId !== stream.convId) return;
+    const a = stream.assistant;
+    const nodes = $$('.msg-assistant[data-msg-id]');
+    const node = nodes.find((n) => n.getAttribute('data-msg-id') === a.id);
+    if (!node) return;
+    const body = $('.md-body', node);
+    if (body) {
+      if (a.content) {
+        body.classList.remove('is-pending');
+        body.innerHTML = MD.renderMarkdown(a.content);
+        MD.enhance(body);
+      } else if (!a.reasoning) {
+        body.innerHTML = '<div class="typing-indicator"><span></span><span></span><span></span><em>' + (stream.conv.mode === 'solve' ? '正在读题、理清思路' : '知微正在想') + '</em></div>';
+      } else {
+        body.innerHTML = '';
+        body.classList.add('is-pending');
+      }
+    }
+    const rslot = $('.reasoning-slot', node);
+    if (rslot) {
+      if (a.reasoning) {
+        let box = $('.reasoning-box', rslot);
+        if (!box) {
+          rslot.innerHTML = '<details class="reasoning-box" open><summary>' + I('bulb') + '<span class="r-label">正在思考…</span><span class="r-hint"></span></summary><div class="reasoning-body markdown"></div></details>';
+          box = $('.reasoning-box', rslot);
+        }
+        const label = $('.r-label', box);
+        if (label) label.textContent = a.content ? '思考过程' : '正在思考…';
+        const rb = $('.reasoning-body', box);
+        if (rb) { rb.innerHTML = MD.renderMarkdown(a.reasoning); MD.enhance(rb); }
+      } else {
+        rslot.innerHTML = '';
+      }
+    }
+    const scroll = $('#chatScroll');
+    if (scroll && state.autoScroll) scroll.scrollTop = scroll.scrollHeight;
+  }
+  function handleStreamEvent(ev, stream) {
+    const a = stream.assistant;
+    if (!ev || typeof ev !== 'object') return;
+    if (ev.type === 'meta') {
+      if (ev.model) a.model = String(ev.model);
+      return;
+    }
+    if (ev.type === 'reasoning' && typeof ev.text === 'string') {
+      a.reasoning = (a.reasoning || '') + ev.text;
+      scheduleStreamPaint(stream);
+      return;
+    }
+    if (ev.type === 'content' && typeof ev.text === 'string') {
+      a.content += ev.text;
+      scheduleStreamPaint(stream);
+      return;
+    }
+    if (ev.type === 'done') { stream.done = ev; return; }
+    if (ev.type === 'error') {
+      const err = new Error(ev.message || '生成中断了，请重试。');
+      err.code = ev.code || 'stream_error';
+      throw err;
+    }
+  }
+  async function runStream(stream, payload) {
+    const { conv, assistant, controller } = stream;
+    try {
+      if (isClientMode()) {
+        const clientCfg = window.ZWClientAI.loadConfig();
+        await window.ZWClientAI.streamChat({
+          cfg: clientCfg,
+          mode: conv.mode,
+          messages: payload,
+          signal: controller.signal,
+          onEvent: (ev) => handleStreamEvent(ev, stream),
+        });
+      } else {
+        const res = await fetch(apiUrl('chat'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: conv.mode, messages: payload }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          let data = null;
+          try { data = await res.json(); } catch (e) { /* ignore */ }
+          const err = new Error((data && data.error && data.error.message) || ('请求失败（HTTP ' + res.status + '）'));
+          err.code = (data && data.error && data.error.code) || 'http_error';
+          throw err;
+        }
+        if (!res.body) throw new Error('服务没有返回数据流，请重试。');
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let fatal = null;
+        const consume = (line) => {
+          const t = line.trim();
+          if (!t) return;
+          let ev;
+          try { ev = JSON.parse(t); } catch (e) { return; }
+          try { handleStreamEvent(ev, stream); }
+          catch (err) { fatal = err; }
+        };
+        try {
+          while (!fatal) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let nl;
+            while ((nl = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, nl);
+              buffer = buffer.slice(nl + 1);
+              consume(line);
+              if (fatal) break;
+            }
+          }
+          if (!fatal) {
+            buffer += decoder.decode();
+            if (buffer.trim()) consume(buffer);
+          }
+        } finally {
+          try { await reader.cancel(); } catch (e) { /* closed */ }
+        }
+        if (fatal) throw fatal;
+      }
+      if (stream.done) {
+        if (stream.done.model) assistant.model = String(stream.done.model);
+        if (stream.done.usage && typeof stream.done.usage === 'object') assistant.usage = stream.done.usage;
+        if (Number.isFinite(Number(stream.done.latencyMs))) assistant.latencyMs = Number(stream.done.latencyMs);
+        if (stream.done.finishReason) assistant.finishReason = String(stream.done.finishReason);
+        state.upstreamStatus = { ok: true, at: Date.now() };
+      } else if (!assistant.content) {
+        throw new Error('连接提前结束，没有收到回答，请重试。');
+      }
+      if (!assistant.content) throw new Error('模型没有返回正文，请重试。');
+    } catch (err) {
+      if (controller.signal.aborted || (err && err.name === 'AbortError')) {
+        if (assistant.content || assistant.reasoning) {
+          assistant.stopped = true;
+        } else {
+          const idx = conv.messages.findIndex((m) => m.id === assistant.id);
+          if (idx >= 0) conv.messages.splice(idx, 1);
+        }
+      } else {
+        assistant.error = (err && err.message) || '生成失败，请重试。';
+        assistant.errorCode = (err && err.code) || 'error';
+        if (['auth', 'no_key', 'forbidden', 'balance', 'network', 'timeout', 'rate_limit', 'upstream', 'cors_or_network'].includes(assistant.errorCode)) {
+          state.upstreamStatus = { ok: false, message: assistant.error, code: assistant.errorCode, at: Date.now() };
+        }
+      }
+    } finally {
+      if (stream.rafId) { try { cancelAnimationFrame(stream.rafId); } catch (e) { /* ignore */ } stream.rafId = 0; stream.paintScheduled = false; }
+      if (activeStream === stream) activeStream = null;
+      if (D.conversations.includes(conv)) {
+        conv.updatedAt = Date.now();
+        persistSoon(20);
+      }
+      renderTopbar();
+      renderSidebar();
+      if (state.page === 'chat') renderChatPage();
+    }
+  }
+  function stopStream() {
+    if (activeStream) {
+      activeStream.controller.abort();
+      const btn = $('#sendBtn');
+      if (btn) btn.disabled = true;
+      showToast('正在停止…');
+    }
+  }
+  function regenerate(msgId) {
+    if (activeStream) { showToast('正在生成中，请稍候，或先点停止。'); return; }
+    const pre = preflightError();
+    if (pre) { showToast(pre, 'error'); if (state.backend && !state.backend.config.hasKey) openSettingsModal(); return; }
+    const conv = getActiveConv();
+    if (!conv) return;
+    const idx = conv.messages.findIndex((m) => m.id === msgId && m.role === 'assistant');
+    if (idx < 0 || idx !== conv.messages.length - 1) { showToast('只能重新生成最后一条回答。'); return; }
+    conv.messages.splice(idx, 1);
+    if (!conv.messages.length || conv.messages[conv.messages.length - 1].role !== 'user') { showToast('找不到对应的问题，请重新提问。'); return; }
+    state.autoScroll = true;
+    renderAssistantStart(conv);
+  }
+  async function copyText(text) {
+    const value = String(text == null ? '' : text);
+    try {
+      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(value); return true; }
+    } catch (e) { /* fallback below */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.left = '-9999px'; ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (e) { return false; }
+  }
+
+  /* ---------------- 错题本 ---------------- */
+  function noteMatches(note, q) {
+    if (!q) return true;
+    const hay = [note.title, note.question, MD.plainText(note.answer)].join(' ').toLowerCase();
+    return hay.includes(q);
+  }
+  function filteredNotes() {
+    const q = state.notesQuery.trim().toLowerCase();
+    return D.notes.filter((n) => {
+      if (state.notesFilter === 'due' && n.mastered) return false;
+      if (state.notesFilter === 'mastered' && !n.mastered) return false;
+      return noteMatches(n, q);
+    });
+  }
+  function notesSummaryHtml() {
+    const due = D.notes.filter((n) => !n.mastered).length;
+    return '<div class="notes-stats">' +
+      '<div class="note-stat"><span>待复习</span><b id="statDue">' + due + '</b></div>' +
+      '<div class="note-stat"><span>已掌握</span><b id="statMastered">' + (D.notes.length - due) + '</b></div>' +
+      '<div class="note-stat"><span>累计收藏</span><b id="statTotal">' + D.notes.length + '</b></div>' +
+      '</div>';
+  }
+  function noteCardHtml(n) {
+    const qHtml = n.question ? MD.renderMarkdown(n.question) : '<p class="muted">（图片题）</p>';
+    const imgs = n.images && n.images.length
+      ? '<div class="note-thumbs">' + n.images.slice(0, 3).map((img) => '<img src="' + esc(img.dataUrl) + '" alt="">').join('') + (n.images.length > 3 ? '<span>+' + (n.images.length - 3) + '</span>' : '') + '</div>'
+      : '';
+    return '<article class="note-card' + (n.mastered ? ' mastered' : '') + '" data-note-id="' + esc(n.id) + '">' +
+      '<div class="note-open" role="button" tabindex="0" data-action="open-note" data-id="' + esc(n.id) + '">' +
+      '<div class="note-top"><span class="note-chip ' + (n.mode === 'chat' ? 'chat' : '') + '">' + modeLabel(n.mode) + ' · 收藏</span><span class="note-date">' + formatShortDate(n.createdAt) + '</span><span class="note-mastery' + (n.mastered ? ' done' : '') + '">' + (n.mastered ? I('check') + '已掌握' : '待复习') + '</span></div>' +
+      '<h3>' + esc(n.title) + '</h3>' +
+      imgs +
+      '<div class="note-question markdown">' + qHtml + '</div>' +
+      '<span class="note-read">查看完整解答 ' + I('arrowRight') + '</span>' +
+      '</div>' +
+      '<div class="note-actions">' +
+      '<button type="button" data-action="toggle-mastered" data-id="' + esc(n.id) + '">' + I(n.mastered ? 'refresh' : 'check') + (n.mastered ? '标回待复习' : '标为已掌握') + '</button>' +
+      '<button type="button" class="danger" data-action="delete-note" data-id="' + esc(n.id) + '" title="删除收藏" aria-label="删除收藏">' + I('trash') + '</button>' +
+      '</div></article>';
+  }
+  function renderNotesList() {
+    const container = $('#notesList');
+    if (!container) return;
+    if (!D.notes.length) {
+      container.innerHTML = '<div class="notes-empty">' +
+        '<div class="notes-empty-art">' + I('bookmark') + '</div>' +
+        '<h3>错题本还是空的</h3>' +
+        '<p>遇到值得再做的题，点回答下方的「错题本」，它就会留在这里，等你过几天再来挑战。</p>' +
+        '<button type="button" class="btn primary" data-action="go-solve">' + I('pen') + '去讲一道题</button>' +
+        '</div>';
+      return;
+    }
+    const list = filteredNotes();
+    if (!list.length) {
+      container.innerHTML = '<div class="notes-empty small"><div class="notes-empty-art">' + I('search') + '</div><h3>没有符合条件的题目</h3><p>换一个关键词，或者切回「全部」看看。</p><button type="button" class="btn soft" data-action="reset-note-filter">' + I('refresh') + '清除筛选</button></div>';
+      return;
+    }
+    container.innerHTML = '<div class="notes-grid">' + list.map(noteCardHtml).join('') + '</div>';
+    MD.enhance(container);
+  }
+  function updateNotesSummary() {
+    const due = D.notes.filter((n) => !n.mastered).length;
+    const a = $('#statDue'), b = $('#statMastered'), c = $('#statTotal');
+    if (a) a.textContent = String(due);
+    if (b) b.textContent = String(D.notes.length - due);
+    if (c) c.textContent = String(D.notes.length);
+    $$('#notesFilters [data-action="set-note-filter"]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.filter === state.notesFilter);
+    });
+  }
+  function renderNotesPage() {
+    const main = $('#mainContent');
+    if (!main) return;
+    const filterBtn = (val, label) => '<button type="button" class="' + (state.notesFilter === val ? 'active' : '') + '" data-action="set-note-filter" data-filter="' + val + '">' + label + '</button>';
+    main.innerHTML = '<div class="notes-page"><div class="notes-wrap">' +
+      '<section class="notes-hero"><div class="notes-hero-copy"><span class="kicker">REVIEW &amp; MASTER</span><h2>把卡住的题，<em>变成会的题。</em></h2><p>收藏的回答会自动放进这里。隔几天重做一遍，比再看十遍更有用。</p></div>' + notesSummaryHtml() + '</section>' +
+      '<div class="notes-toolbar"><div class="seg-control notes-filter" id="notesFilters" role="group" aria-label="筛选收藏">' + filterBtn('all', '全部') + filterBtn('due', '待复习') + filterBtn('mastered', '已掌握') + '</div>' +
+      '<label class="notes-search">' + I('search') + '<input type="search" id="notesSearch" placeholder="搜题目或关键词" aria-label="搜索错题本" autocomplete="off" value="' + esc(state.notesQuery) + '"></label></div>' +
+      '<div id="notesList" class="notes-list"></div>' +
+      '</div></div>';
+    renderNotesList();
+    MD.enhance(main);
+  }
+  function openNoteModal(id) {
+    const note = D.notes.find((n) => n.id === id);
+    if (!note) return;
+    const imgs = note.images && note.images.length
+      ? '<div class="note-detail-images">' + note.images.map((img, idx) => '<button type="button" data-action="preview-note-image" data-note-id="' + esc(note.id) + '" data-index="' + idx + '"><img src="' + esc(img.dataUrl) + '" alt="' + esc(img.name || '题目图片') + '"></button>').join('') + '</div>'
+      : '';
+    const body = '<div class="note-detail">' +
+      '<div class="note-detail-meta"><span class="note-chip ' + (note.mode === 'chat' ? 'chat' : '') + '">' + modeLabel(note.mode) + ' · 收藏</span><span>' + formatFullDate(note.createdAt) + '</span><span class="note-mastery' + (note.mastered ? ' done' : '') + '">' + (note.mastered ? I('check') + '已掌握' : '待复习') + '</span></div>' +
+      imgs +
+      '<section class="note-section"><h3>题目</h3><div class="markdown">' + (note.question ? MD.renderMarkdown(note.question) : '<p class="muted">（图片题，请查看上方图片）</p>') + '</div></section>' +
+      '<section class="note-section answer"><h3>收藏的解答</h3><div class="markdown">' + MD.renderMarkdown(note.answer) + '</div></section>' +
+      '</div>';
+    const footer = '<button type="button" class="btn primary" data-action="practice-note" data-id="' + esc(note.id) + '">' + I('spark') + '出一道变式题</button>' +
+      '<button type="button" class="btn soft" data-action="toggle-note-mastered-modal" data-id="' + esc(note.id) + '">' + I(note.mastered ? 'refresh' : 'check') + (note.mastered ? '标为待复习' : '标为已掌握') + '</button>' +
+      '<button type="button" class="btn ghost danger" data-action="delete-note-modal" data-id="' + esc(note.id) + '">' + I('trash') + '删除</button>';
+    openModal({ title: note.title, kicker: '错题回顾', body, footer, className: 'modal-wide note-modal', kind: 'note' });
+    if (state.modal) state.modal.noteId = note.id;
+    MD.enhance($('#modalLayer'));
+  }
+  function findQuestionForAssistant(conv, assistantId) {
+    const idx = conv.messages.findIndex((m) => m.id === assistantId);
+    for (let i = idx - 1; i >= 0; i--) if (conv.messages[i].role === 'user') return conv.messages[i];
+    return null;
+  }
+  function updateNoteButton(btn, saved) {
+    if (!btn) return;
+    btn.classList.toggle('saved', saved);
+    btn.title = saved ? '移出错题本' : '收入错题本';
+    btn.innerHTML = I('bookmark') + '<span>' + (saved ? '已收藏' : '错题本') + '</span>';
+  }
+  function toggleNoteForMessage(convId, msgId, btn) {
+    const conv = getConv(convId);
+    if (!conv) return;
+    const assistant = conv.messages.find((m) => m.id === msgId && m.role === 'assistant');
+    if (!assistant || !assistant.content) return;
+    const existing = D.notes.findIndex((n) => n.sourceMsgId === msgId);
+    if (existing >= 0) {
+      D.notes.splice(existing, 1);
+      updateNoteButton(btn, false);
+      showToast('已移出错题本');
+    } else {
+      const user = findQuestionForAssistant(conv, msgId);
+      if (!user) { showToast('找不到对应的问题，无法收藏。', 'error'); return; }
+      D.notes.unshift({
+        id: uid('note'), title: conv.title, question: user.content || '', answer: assistant.content,
+        images: (user.images || []).map((img) => ({ id: img.id, name: img.name, dataUrl: img.dataUrl, width: img.width, height: img.height })),
+        mode: conv.mode, createdAt: Date.now(), mastered: false, sourceConvId: conv.id, sourceMsgId: msgId,
+      });
+      updateNoteButton(btn, true);
+      showToast('已收入错题本，之后可以出变式题');
+    }
+    persistSoon();
+    renderSidebar();
+    if (state.page === 'notes') { updateNotesSummary(); renderNotesList(); }
+  }
+  function toggleMastered(id) {
+    const note = D.notes.find((n) => n.id === id);
+    if (!note) return;
+    note.mastered = !note.mastered;
+    persistSoon();
+    showToast(note.mastered ? '已标记为掌握，真不错。' : '已放回待复习');
+    renderSidebar();
+    if (state.page === 'notes') { updateNotesSummary(); renderNotesList(); }
+  }
+  function deleteNoteConfirmed(id) {
+    D.notes = D.notes.filter((n) => n.id !== id);
+    persistSoon();
+    renderSidebar();
+    if (state.page === 'notes') { updateNotesSummary(); renderNotesList(); }
+    showToast('已删除这道收藏');
+  }
+  function practiceFromNote(id) {
+    const note = D.notes.find((n) => n.id === id);
+    if (!note) return;
+    closeModal();
+    if (activeStream) activeStream.controller.abort();
+    const rawQ = String(note.question || '').trim().slice(0, 6000);
+    let text = rawQ
+      ? '请根据下面这道题，给我出一道同类型的变式题（先不要给答案），等我做完再帮我批改：\n\n' + rawQ
+      : '请根据图片里的题目，给我出一道同类型的变式题（先不要给答案），等我做完再帮我批改。';
+    if (note.mode === 'chat' && !note.images.length) text = '我们来做个小练习。请根据下面的内容出一道帮助巩固理解的小题（先不要给答案），等我回答后再帮我批改：\n\n' + rawQ;
+    startNewChat('solve', { skipFocus: true });
+    submitMessage(text, {
+      title: '变式 · ' + note.title,
+      imagesOverride: (note.images || []).map((img) => ({ id: uid('img'), name: img.name || '题目图片', dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0 })),
+    });
+  }
+
+  /* ---------------- 模态框 / 轻提示 ---------------- */
+  function openModal({ title, kicker, body, footer, className, kind }) {
+    const layer = $('#modalLayer');
+    if (!layer) return;
+    const lastFocus = state.modal && state.modal.lastFocus ? state.modal.lastFocus : document.activeElement;
+    state.modal = { kind: kind || 'generic', lastFocus };
+    layer.innerHTML = '<div class="modal-scrim" data-action="modal-backdrop"><section class="modal-card ' + (className || '') + '" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">' +
+      '<header class="modal-head"><div><div class="modal-kicker">' + esc(kicker || 'ZHIWEI') + '</div><h2 id="modalTitle">' + esc(title) + '</h2></div><button type="button" class="icon-btn modal-close" data-action="close-modal" aria-label="关闭">' + I('x') + '</button></header>' +
+      '<div class="modal-body">' + body + '</div>' + (footer ? '<footer class="modal-foot">' + footer + '</footer>' : '') + '</section></div>';
+    document.body.classList.add('modal-open');
+    const card = $('.modal-card', layer);
+    if (card) card.focus({ preventScroll: true });
+  }
+  function closeModal() {
+    const layer = $('#modalLayer');
+    const current = state.modal;
+    const lb = state.lightbox;
+    if (current && current.kind === 'lightbox' && lb && lb.returnNote && D.notes.some((n) => n.id === lb.returnNote)) {
+      const returnId = lb.returnNote;
+      state.lightbox = null;
+      openNoteModal(returnId);
+      return;
+    }
+    const prev = current && current.lastFocus;
+    if (layer) layer.innerHTML = '';
+    document.body.classList.remove('modal-open');
+    state.modal = null;
+    state.lightbox = null;
+    if (prev && prev.isConnected && typeof prev.focus === 'function') { try { prev.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }
+  }
+  function confirmDialog(opts) {
+    const footer = '<button type="button" class="btn soft" data-action="close-modal">取消</button><button type="button" class="btn ' + (opts.danger ? 'danger-solid' : 'primary') + '" id="confirmYesBtn" data-action="confirm-yes">' + esc(opts.confirmLabel || '确定') + '</button>';
+    openModal({ title: opts.title, kicker: opts.kicker || '请确认', body: '<p class="confirm-text">' + esc(opts.message) + '</p>', footer, className: 'confirm-modal', kind: 'confirm' });
+    state.modal.onConfirm = opts.onConfirm;
+  }
+  function openLightbox(images, index) {
+    const imgs = (images || []).filter((img) => img && typeof img.dataUrl === 'string');
+    if (!imgs.length) return;
+    const idx = Math.max(0, Math.min(imgs.length - 1, Number(index) || 0));
+    const returnNote = state.modal && state.modal.kind === 'note' ? (state.modal.noteId || null) : null;
+    state.lightbox = { images: imgs, index: idx, returnNote };
+    renderLightbox();
+  }
+  function renderLightbox() {
+    const layer = $('#modalLayer');
+    const lb = state.lightbox;
+    if (!layer || !lb) return;
+    const img = lb.images[lb.index];
+    const prevFocus = state.modal && state.modal.lastFocus ? state.modal.lastFocus : document.activeElement;
+    state.modal = { kind: 'lightbox', lastFocus: prevFocus };
+    layer.innerHTML = '<div class="lightbox-scrim" data-action="modal-backdrop"><div class="lightbox-card" role="dialog" aria-modal="true" aria-label="查看图片">' +
+      '<button type="button" class="icon-btn lightbox-close" data-action="close-modal" aria-label="关闭">' + I('x') + '</button>' +
+      '<img src="' + esc(img.dataUrl) + '" alt="' + esc(img.name || '题目图片') + '">' +
+      '<div class="lightbox-foot"><span>' + esc(img.name || '题目图片') + '</span><span>' + (lb.index + 1) + ' / ' + lb.images.length + '</span></div>' +
+      (lb.images.length > 1 ? '<div class="lightbox-thumbs">' + lb.images.map((im, i) => '<button type="button" class="' + (i === lb.index ? 'active' : '') + '" data-action="lightbox-thumb" data-index="' + i + '"><img src="' + esc(im.dataUrl) + '" alt=""></button>').join('') + '</div>' : '') +
+      '</div></div>';
+    document.body.classList.add('modal-open');
+  }
+
+  /* ---------------- 设置 ---------------- */
+  function setSettingsResult(kind, msg) {
+    const el = $('#settingsResult');
+    if (!el) return;
+    el.hidden = false;
+    el.className = 'settings-result ' + kind;
+    el.innerHTML = (kind === 'ok' ? I('check') : kind === 'bad' ? I('alert') : '<span class="mini-spinner"></span>') + '<span>' + esc(msg) + '</span>';
+  }
+  function setSettingsBusy(form, busy, label) {
+    const btn = $('#saveSettingsBtn');
+    if (btn) {
+      btn.disabled = Boolean(busy);
+      if (busy) btn.innerHTML = '<span class="btn-spinner"></span>' + esc(label || '处理中…');
+      else btn.innerHTML = I('check') + '保存并测试连接';
+    }
+    if (form) form.dataset.busy = busy ? '1' : '0';
+  }
+  function openSettingsModal() {
+    const st = modelStatus();
+    const cfg = st.cfg || { baseUrl: 'https://api.beichenapi.com/v1', model: 'gpt-6.3-astra', hasKey: false, keySource: 'none', keyHint: '', proxyUrl: '' };
+    const clientMode = isClientMode();
+    const themeBtn = (val, label) => '<button type="button" class="' + (D.settings.theme === val ? 'active' : '') + '" data-action="set-theme" data-theme="' + val + '">' + label + '</button>';
+    const readBtn = (val, label) => '<button type="button" class="' + (D.settings.reading === val ? 'active' : '') + '" data-action="set-reading" data-reading="' + val + '">' + label + '</button>';
+    const cfgSummary = cfg.hasKey
+      ? esc(cfg.baseUrl) + ' · 密钥尾号 ' + esc(cfg.keyHint || '••••') + ' · ' + esc(sourceLabel(cfg.keySource))
+      : esc(cfg.baseUrl) + ' · 尚未配置密钥';
+    const locked = cfg.editable === false || cfg.keySource === 'cloud' || Boolean(state.backend && state.backend.capabilities && state.backend.capabilities.cloud);
+    const mainSetHtml = locked
+      ? '<section class="settings-section main-set"><div class="set-head"><div><h3>模型连接</h3><p>云端常开版 · 电脑关机也能用</p></div><span class="status-pill ' + st.dot + '" id="connStatusPill"><i></i>' + esc(st.pill) + '</span></div>' +
+        '<div class="conn-summary"><span class="conn-orb">' + I('spark') + '</span><div><b id="setModelName">' + esc(st.name) + '</b><small id="setConnSummary">' + cfgSummary + '</small></div></div>' +
+        '<p class="hint" id="settingsKeyHint">' + esc(keySourceSentence(cfg.keySource)) + '。手机和电脑都不需要保存 API Key，电脑关机后仍可使用；更换模型或 Key 需要重新部署云端版本。</p>' +
+        '<div class="form-actions"><button type="button" class="btn soft" data-action="test-cloud" id="testCloudBtn">' + I('spark') + '测试云端连接</button></div>' +
+        '<div id="settingsResult" class="settings-result" role="status" hidden></div></section>'
+      : '<section class="settings-section main-set"><div class="set-head"><div><h3>模型连接</h3><p>' + (clientMode ? '纯前端模式 · Key 只存当前设备浏览器' : '北辰中转站 · OpenAI 兼容接口 · 支持文字和图片') + '</p></div><span class="status-pill ' + st.dot + '" id="connStatusPill"><i></i>' + esc(st.pill) + '</span></div>' +
+        '<form id="settingsForm" novalidate autocomplete="off">' +
+        '<div class="conn-summary"><span class="conn-orb">' + I('spark') + '</span><div><b id="setModelName">' + esc(st.name) + '</b><small id="setConnSummary">' + cfgSummary + '</small></div></div>' +
+        '<label class="form-field"><span>接口地址 <small>Base URL</small></span><input id="setBaseUrl" name="baseUrl" type="url" spellcheck="false" autocomplete="off" value="' + esc(cfg.baseUrl) + '" placeholder="https://api.beichenapi.com/v1"></label>' +
+        '<label class="form-field"><span>模型 ID</span><input id="setModel" name="model" type="text" spellcheck="false" autocomplete="off" value="' + esc(cfg.model) + '" placeholder="gpt-6.3-astra"></label>' +
+        (clientMode ? '<label class="form-field"><span>CORS 代理地址 <small>可选；北辰直连会被浏览器拦截</small></span><input id="setProxyUrl" name="proxyUrl" type="text" spellcheck="false" autocomplete="off" value="' + esc(cfg.proxyUrl || '') + '" placeholder="https://你的代理.workers.dev"></label>' : '') +
+        '<label class="form-field"><span>API Key <small>' + (cfg.hasKey ? '已配置 · 尾号 ' + esc(cfg.keyHint || '••••') : '未配置') + '</small></span><div class="key-wrap"><input id="setApiKey" name="apiKey" type="password" spellcheck="false" autocomplete="new-password" placeholder="' + (cfg.hasKey ? '已保存密钥，留空表示不修改' : '粘贴北辰 API Key（sk- 开头）') + '"><button type="button" class="key-eye" id="keyEyeBtn" data-action="toggle-key" aria-label="显示或隐藏密钥">' + I('eye') + '</button></div></label>' +
+        '<p class="hint" id="settingsKeyHint">' + esc(keySourceSentence(cfg.keySource)) + (clientMode ? '。Key 只保存在这台设备的浏览器里，只会发给你填写的接口或代理；不会进入聊天记录或备份。' : '。密钥只保存在本机服务端，不会写进浏览器存储或聊天记录。') + '</p>' +
+        (clientMode ? '<p class="hint">北辰接口不开放浏览器跨域（CORS）：直连若报错，请把随项目的 <code>worker/cors-proxy.js</code> 部署成代理，并把地址填到上面的「CORS 代理地址」。回答不设 max_tokens / 上下文条数上限。</p>' : '') +
+        '<div class="form-actions"><button type="submit" class="btn primary" id="saveSettingsBtn">' + I('check') + '保存并测试连接</button>' + ((clientMode ? cfg.hasKey : cfg.keySource === 'config') ? '<button type="button" class="btn ghost" data-action="clear-key" id="clearKeyBtn">' + (clientMode ? '清除浏览器密钥' : '清除本地覆盖') + '</button>' : '') + '</div>' +
+        '</form><div id="settingsResult" class="settings-result" role="status" hidden></div></section>';
+    const body = '<div class="settings-grid">' + mainSetHtml +
+      '<div class="settings-side">' +
+      '<section class="settings-section"><div class="set-head"><div><h3>外观与阅读</h3><p>长时间看公式，也要舒服</p></div></div>' +
+      '<div class="pref-row"><span>主题</span><div class="seg-control">' + themeBtn('auto', '跟随系统') + themeBtn('light', '浅色') + themeBtn('dark', '深色') + '</div></div>' +
+      '<div class="pref-row"><span>正文大小</span><div class="seg-control">' + readBtn('normal', '标准') + readBtn('comfortable', '舒适') + readBtn('large', '大') + '</div></div></section>' +
+      '<section class="settings-section"><div class="set-head"><div><h3>数据与备份</h3><p>' + D.conversations.filter((c) => c.messages.length).length + ' 段对话 · ' + D.notes.length + ' 道收藏 · 保存在此浏览器</p></div></div>' +
+      '<div class="data-actions"><button type="button" class="btn soft" data-action="export-data">' + I('download') + '导出备份</button><button type="button" class="btn soft" data-action="import-data">' + I('upload') + '导入备份</button></div>' +
+      '<div class="data-danger"><button type="button" class="text-btn" data-action="clear-conversations">清空所有对话</button><span>·</span><button type="button" class="text-btn danger" data-action="clear-all-data">重置全部数据</button></div></section>' +
+      '<section class="settings-about"><img src="./icons/favicon.svg" alt=""><div><b>知微 · 数学学习助手</b><span>v' + APP_VERSION + ' · GPT-6.3 Astra · 图片识题 &amp; LaTeX' + (locked ? ' · 云端常开' : (clientMode ? ' · 纯前端' : '')) + '</span></div></section>' +
+      '</div></div>';
+    openModal({ title: '设置', kicker: 'SETTINGS', body, className: 'modal-wide settings-modal', kind: 'settings' });
+    const form = $('#settingsForm');
+    if (form) form.addEventListener('submit', (e) => { e.preventDefault(); saveAndTestSettings(form); });
+  }
+  async function saveAndTestSettings(form) {
+    if (form.dataset.busy === '1') return;
+    const fd = new FormData(form);
+    setSettingsBusy(form, true, '正在保存…');
+    setSettingsResult('info', '正在保存连接设置…');
+    const btn = $('#saveSettingsBtn');
+    try {
+      let data;
+      if (isClientMode()) {
+        const ai = clientAi();
+        const cur = ai.loadConfig();
+        const key = String(fd.get('apiKey') || '').trim();
+        const next = ai.saveConfig({
+          baseUrl: fd.get('baseUrl'), model: fd.get('model'), proxyUrl: fd.get('proxyUrl'), apiKey: key || cur.apiKey,
+        });
+        if (state.backend) state.backend.config = ai.publicConfig(next);
+        state.upstreamStatus = null;
+        const keyInput = $('#setApiKey');
+        if (keyInput) { keyInput.value = ''; keyInput.type = 'password'; keyInput.placeholder = next.apiKey ? '已保存密钥，留空表示不修改' : '粘贴北辰 API Key（sk- 开头）'; }
+        const hint = $('#settingsKeyHint');
+        if (hint) hint.textContent = keySourceSentence('browser') + '。Key 只保存在这台设备的浏览器里，只会发给你填写的接口或代理；不会进入聊天记录或备份。';
+        const nameEl = $('#setModelName');
+        if (nameEl) nameEl.textContent = prettyModel(next.model);
+        const summaryEl = $('#setConnSummary');
+        if (summaryEl) summaryEl.textContent = next.baseUrl + ' · ' + (next.apiKey ? '密钥尾号 ' + next.apiKey.slice(-4) + ' · 本机浏览器' : '尚未配置密钥');
+        if (btn) btn.innerHTML = '<span class="btn-spinner"></span>正在测试连接…';
+        setSettingsResult('info', '设置已保存，正在测试连接…');
+        data = await ai.testConnection(next);
+      } else {
+        const patch = {
+          baseUrl: String(fd.get('baseUrl') || '').trim(),
+          model: String(fd.get('model') || '').trim(),
+        };
+        const key = String(fd.get('apiKey') || '').trim();
+        if (key) patch.apiKey = key;
+        let res = await fetch(apiUrl('settings'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+        let j = await res.json().catch(() => ({}));
+        if (!res.ok) { const err = new Error((j.error && j.error.message) || ('保存失败（HTTP ' + res.status + '）')); err.code = j.error && j.error.code; throw err; }
+        if (!state.backend) state.backend = { ok: true, app: 'zhiwei' };
+        state.backend.config = j.config;
+        state.upstreamStatus = null;
+        const keyInput = $('#setApiKey');
+        if (keyInput) { keyInput.value = ''; keyInput.type = 'password'; keyInput.placeholder = j.config.hasKey ? '已保存密钥，留空表示不修改' : '粘贴北辰 API Key（sk- 开头）'; }
+        const hint = $('#settingsKeyHint');
+        if (hint) hint.textContent = keySourceSentence(j.config.keySource) + '。密钥只保存在本机服务端，不会写进浏览器存储或聊天记录。';
+        const nameEl = $('#setModelName');
+        if (nameEl) nameEl.textContent = prettyModel(j.config.model);
+        const summaryEl = $('#setConnSummary');
+        if (summaryEl) summaryEl.textContent = j.config.baseUrl + ' · ' + (j.config.hasKey ? '密钥尾号 ' + j.config.keyHint + ' · ' + sourceLabel(j.config.keySource) : '尚未配置密钥');
+        if (btn) btn.innerHTML = '<span class="btn-spinner"></span>正在测试连接…';
+        setSettingsResult('info', '设置已保存，正在测试连接…');
+        res = await fetch(apiUrl('test'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) { const err = new Error((data.error && data.error.message) || ('连接测试失败（HTTP ' + res.status + '）')); err.code = data.error && data.error.code; throw err; }
+      }
+      state.upstreamStatus = { ok: true, at: Date.now() };
+      const pill = $('#connStatusPill');
+      if (pill) { pill.className = 'status-pill ok'; pill.innerHTML = '<i></i>已连接'; }
+      updateModelUI(); renderSidebar();
+      setSettingsResult('ok', '连接成功 · ' + prettyModel(data.model || state.backend.config.model) + ' 已就绪（' + (formatLatency(data.latencyMs) || '已响应') + '）。');
+      if (btn) { btn.disabled = false; btn.innerHTML = I('check') + '已保存并连接'; }
+      form.dataset.busy = '0';
+      showToast('连接成功，可以开始提问了');
+    } catch (err) {
+      state.upstreamStatus = { ok: false, message: err.message || '连接失败', code: err.code || 'error', at: Date.now() };
+      const pill = $('#connStatusPill');
+      if (pill) { pill.className = 'status-pill err'; pill.innerHTML = '<i></i>连接异常'; }
+      updateModelUI(); renderSidebar();
+      setSettingsResult('bad', err.message || '操作失败，请检查设置后重试。');
+      if (btn) { btn.disabled = false; btn.innerHTML = I('check') + '保存并测试连接'; }
+      form.dataset.busy = '0';
+    }
+  }
+  async function clearLocalKey() {
+    const btn = $('#clearKeyBtn');
+    if (btn) btn.disabled = true;
+    if (isClientMode()) {
+      try {
+        const ai = clientAi();
+        const cur = ai.loadConfig();
+        const next = ai.saveConfig({ ...cur, apiKey: '' });
+        if (state.backend) state.backend.config = ai.publicConfig(next);
+        state.upstreamStatus = null;
+        updateModelUI(); renderSidebar();
+        showToast('已清除浏览器里的 API Key');
+        openSettingsModal();
+      } catch (err) {
+        setSettingsResult('bad', err.message || '清除失败');
+        if (btn) btn.disabled = false;
+      }
+      return;
+    }
+    setSettingsResult('info', '正在清除本地保存的密钥…');
+    try {
+      const res = await fetch(apiUrl('settings'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clearKey: true }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error((data.error && data.error.message) || '清除失败');
+      if (state.backend) state.backend.config = data.config;
+      state.upstreamStatus = null;
+      updateModelUI(); renderSidebar();
+      showToast(data.config.hasKey ? '已清除本地覆盖，改用 ' + sourceLabel(data.config.keySource) : '已清除本地密钥');
+      openSettingsModal();
+    } catch (err) {
+      setSettingsResult('bad', err.message || '清除失败');
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function testCloudConnection(btn) {
+    if (btn) btn.disabled = true;
+    setSettingsResult('info', '正在测试云端连接…');
+    try {
+      const res = await fetch(apiUrl('test'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) { const err = new Error((data.error && data.error.message) || ('连接测试失败（HTTP ' + res.status + '）')); err.code = data.error && data.error.code; throw err; }
+      state.upstreamStatus = { ok: true, at: Date.now() };
+      updateModelUI(); renderSidebar();
+      const pill = $('#connStatusPill');
+      if (pill) { pill.className = 'status-pill ok'; pill.innerHTML = '<i></i>已连接'; }
+      setSettingsResult('ok', '云端连接成功 · ' + prettyModel(data.model || (state.backend && state.backend.config && state.backend.config.model) || 'gpt-6.3-astra') + ' 已就绪（' + (formatLatency(data.latencyMs) || '已响应') + '）。');
+    } catch (err) {
+      state.upstreamStatus = { ok: false, message: err.message || '云端连接失败', code: err.code || 'error', at: Date.now() };
+      updateModelUI(); renderSidebar();
+      const pill = $('#connStatusPill');
+      if (pill) { pill.className = 'status-pill err'; pill.innerHTML = '<i></i>连接异常'; }
+      setSettingsResult('bad', err.message || '云端连接失败，请稍后再试。');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  /* ---------------- 导入导出 / 清空 ---------------- */
+  function downloadFile(filename, content, mime) {
+    try {
+      const blob = new Blob([content], { type: mime || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
+    } catch (e) {
+      showToast('导出失败，请检查浏览器下载权限。', 'error');
+      return false;
+    }
+  }
+  function exportConversationMarkdown() {
+    const conv = getActiveConv();
+    if (!conv || !conv.messages.length) { showToast('当前没有可导出的对话。'); return; }
+    const safeTitle = conv.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || '对话';
+    const lines = ['# ' + conv.title, '', '> 知微 · ' + modeLabel(conv.mode) + '模式 · 导出时间 ' + formatFullDate(Date.now()), '', '---', ''];
+    for (const m of conv.messages) {
+      if (m.role === 'user') {
+        lines.push('## 我', '');
+        if (m.images && m.images.length) lines.push('> 附图 ' + m.images.length + ' 张（保存在知微应用内）', '');
+        if (m.content) lines.push(m.content, '');
+      } else if (m.content) {
+        lines.push('## 知微', '');
+        if (m.error) lines.push('> 备注：' + m.error, '');
+        lines.push(m.content, '');
+      }
+    }
+    lines.push('---', '', '*由知微 · 数学学习助手导出*');
+    if (downloadFile('知微-' + safeTitle + '-' + dayKey(Date.now()) + '.md', lines.join('\n'), 'text/markdown;charset=utf-8')) showToast('已导出当前对话');
+  }
+  function exportAllData() {
+    const payload = JSON.stringify(D, null, 2);
+    const stamp = dayKey(Date.now()).replace(/-/g, '') + '-' + pad2(new Date().getHours()) + pad2(new Date().getMinutes());
+    if (downloadFile('zhiwei-backup-' + stamp + '.json', payload, 'application/json;charset=utf-8')) showToast('完整备份已导出');
+  }
+  function importAllDataFromText(text) {
+    let parsed;
+    try { parsed = JSON.parse(text); } catch (e) { showToast('备份文件不是有效的 JSON。', 'error'); return; }
+    if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.conversations) && !Array.isArray(parsed.notes))) {
+      showToast('这个文件不像是知微的备份。', 'error'); return;
+    }
+    const imported = Store.normalizeState(parsed);
+    confirmDialog({
+      title: '恢复这份备份？', kicker: 'IMPORT BACKUP',
+      message: '导入后会覆盖当前浏览器里的对话、错题本和偏好设置。建议先导出当前数据留底。',
+      confirmLabel: '覆盖并恢复',
+      onConfirm: async () => {
+        if (activeStream) activeStream.controller.abort();
+        D = imported;
+        await persistNow();
+        closeModal();
+        state.page = 'chat'; state.historyQuery = ''; state.notesQuery = ''; state.notesFilter = 'all';
+        const hi = $('#historySearch'); if (hi) hi.value = '';
+        drafts.clear();
+        ensureActiveConversation();
+        applyTheme(D.settings.theme, { persist: false });
+        applyReading(D.settings.reading);
+        renderAll();
+        showToast('备份已恢复');
+      },
+    });
+  }
+  function clearAllConversations() {
+    if (activeStream) activeStream.controller.abort();
+    D.conversations = [];
+    D.activeId = null;
+    state.page = 'chat';
+    state.symbolsOpen = false;
+    drafts.clear();
+    ensureActiveConversation();
+    persistSoon();
+    renderAll();
+    showToast('对话已清空，错题本保留');
+  }
+  function resetAllData() {
+    if (activeStream) activeStream.controller.abort();
+    D = Store.makeDefaultState();
+    state.page = 'chat'; state.historyQuery = ''; state.notesFilter = 'all'; state.notesQuery = ''; state.symbolsOpen = false;
+    const hi = $('#historySearch'); if (hi) hi.value = '';
+    drafts.clear();
+    ensureActiveConversation();
+    persistNow();
+    applyTheme(D.settings.theme, { persist: false });
+    applyReading(D.settings.reading);
+    renderAll();
+    showToast('已重置全部本地数据');
+  }
+
+  /* ---------------- 动作分发 ---------------- */
+  function onDocumentClick(e) {
+    const codeBtn = e.target.closest('[data-copy-code]');
+    if (codeBtn) {
+      const block = codeBtn.closest('.code-block');
+      const code = block ? $('pre code', block) : null;
+      if (code) {
+        copyText(code.textContent || '').then((ok) => {
+          if (!ok) { showToast('复制失败，请手动选择代码。', 'error'); return; }
+          const label = $('span', codeBtn);
+          if (label) label.textContent = '已复制';
+          codeBtn.classList.add('copied');
+          setTimeout(() => { if (label) label.textContent = '复制'; codeBtn.classList.remove('copied'); }, 1600);
+        });
+      }
+      return;
+    }
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const action = btn.dataset.action;
+    if (action === 'modal-backdrop') {
+      if (e.target === btn) closeModal();
+      return;
+    }
+    if (btn.disabled) return;
+
+    switch (action) {
+      case 'open-sidebar': openSidebar(); break;
+      case 'close-sidebar': closeSidebar(); break;
+      case 'new-chat': startNewChat((getActiveConv() && getActiveConv().mode) || D.settings.mode || 'solve'); break;
+      case 'mode':
+      case 'switch-mode':
+      case 'set-mode': requestMode(btn.dataset.mode); break;
+      case 'page': openPage(btn.dataset.page); break;
+      case 'open-settings': closeSidebar(); openSettingsModal(); break;
+      case 'close-modal': closeModal(); break;
+      case 'confirm-yes': {
+        const cb = state.modal && state.modal.onConfirm;
+        if (typeof cb === 'function') cb();
+        break;
+      }
+      case 'toggle-theme': {
+        const dark = document.documentElement.dataset.theme === 'dark';
+        applyTheme(dark ? 'light' : 'dark');
+        break;
+      }
+      case 'export-conversation': exportConversationMarkdown(); break;
+      case 'set-theme': applyTheme(btn.dataset.theme); updateThemeButtons(); break;
+      case 'set-reading': D.settings.reading = btn.dataset.reading; applyReading(D.settings.reading); persistSoon(); break;
+      case 'open-conv': switchConversation(btn.dataset.id); break;
+      case 'toggle-pin': {
+        const c = getConv(btn.dataset.id);
+        if (c) { c.pinned = !c.pinned; persistSoon(); renderHistory(); showToast(c.pinned ? '已置顶' : '已取消置顶'); }
+        break;
+      }
+      case 'delete-conv': {
+        const c = getConv(btn.dataset.id);
+        if (!c) break;
+        confirmDialog({
+          title: '删除这段对话？', kicker: 'DELETE CHAT',
+          message: '「' + c.title + '」将从本机删除，无法恢复。已经收进错题本的题目不会被删除。',
+          confirmLabel: '删除对话', danger: true,
+          onConfirm: async () => {
+            if (activeStream && activeStream.convId === c.id) activeStream.controller.abort();
+            D.conversations = D.conversations.filter((x) => x.id !== c.id);
+            if (D.activeId === c.id) {
+              const next = D.conversations.filter((x) => x.messages.length > 0).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+              D.activeId = next ? next.id : null;
+              if (next) D.settings.mode = next.mode;
+              ensureActiveConversation();
+            }
+            pruneOtherEmpties(D.activeId);
+            closeModal();
+            persistSoon();
+            renderAll();
+            showToast('对话已删除');
+          },
+        });
+        break;
+      }
+      case 'use-starter': {
+        const conv = getActiveConv(); if (!conv) break;
+        const draft = getDraft(conv.id);
+        draft.text = btn.dataset.text || '';
+        const ta = $('#composer');
+        if (ta) { ta.value = draft.text; autosize(ta); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); refreshSendButton(); }
+        break;
+      }
+      case 'send': submitMessage(); break;
+      case 'stop': stopStream(); break;
+      case 'attach-image': {
+        const input = $('#fileInput');
+        if (input) input.click();
+        break;
+      }
+      case 'toggle-symbols': {
+        state.symbolsOpen = !state.symbolsOpen;
+        const p = $('#symbolPalette'); const b = $('#symbolToggle');
+        if (p) p.hidden = !state.symbolsOpen;
+        if (b) b.setAttribute('aria-expanded', state.symbolsOpen ? 'true' : 'false');
+        break;
+      }
+      case 'insert-symbol': insertAtCursor(btn.dataset.insert || ''); break;
+      case 'remove-draft-image': removeDraftImage(btn.dataset.imgId); break;
+      case 'preview-draft-image': {
+        const draft = getActiveDraft();
+        const idx = draft.images.findIndex((i) => i.id === btn.dataset.imgId);
+        if (idx >= 0) openLightbox(draft.images.filter((i) => !i.loading), Math.max(0, draft.images.filter((i) => !i.loading).findIndex((i) => i.id === btn.dataset.imgId)));
+        break;
+      }
+      case 'preview-msg-image': {
+        const conv = getActiveConv(); const msg = conv && conv.messages.find((m) => m.id === btn.dataset.msgId);
+        if (msg && msg.images) openLightbox(msg.images, Number(btn.dataset.index) || 0);
+        break;
+      }
+      case 'preview-note-image': {
+        const note = D.notes.find((n) => n.id === btn.dataset.noteId);
+        if (note && note.images) openLightbox(note.images, Number(btn.dataset.index) || 0);
+        break;
+      }
+      case 'lightbox-thumb': {
+        if (state.lightbox) { state.lightbox.index = Number(btn.dataset.index) || 0; renderLightbox(); }
+        break;
+      }
+      case 'copy-msg': {
+        const conv = getActiveConv(); const msg = conv && conv.messages.find((m) => m.id === btn.dataset.msgId);
+        if (msg) copyText(msg.content || '').then((ok) => showToast(ok ? '已复制回答（Markdown / LaTeX 原文）' : '复制失败，请手动选择文字。', ok ? '' : 'error'));
+        break;
+      }
+      case 'regenerate': regenerate(btn.dataset.msgId); break;
+      case 'followup': submitMessage(btn.dataset.text || '', { override: true }); break;
+      case 'save-note': {
+        const conv = getActiveConv();
+        if (conv) toggleNoteForMessage(conv.id, btn.dataset.msgId, btn);
+        break;
+      }
+      case 'go-solve': requestMode('solve'); break;
+      case 'set-note-filter': state.notesFilter = btn.dataset.filter || 'all'; updateNotesSummary(); renderNotesList(); break;
+      case 'reset-note-filter': state.notesFilter = 'all'; state.notesQuery = ''; { const si = $('#notesSearch'); if (si) si.value = ''; } updateNotesSummary(); renderNotesList(); break;
+      case 'open-note': openNoteModal(btn.dataset.id); break;
+      case 'toggle-mastered': toggleMastered(btn.dataset.id); break;
+      case 'toggle-note-mastered-modal': {
+        const id = btn.dataset.id;
+        toggleMastered(id);
+        if (D.notes.some((n) => n.id === id)) openNoteModal(id); else closeModal();
+        break;
+      }
+      case 'delete-note': {
+        const n = D.notes.find((x) => x.id === btn.dataset.id);
+        if (!n) break;
+        confirmDialog({ title: '删除这道收藏？', message: '删除后无法恢复，但原对话不会受影响。', confirmLabel: '删除收藏', danger: true, onConfirm: () => { closeModal(); deleteNoteConfirmed(n.id); } });
+        break;
+      }
+      case 'delete-note-modal': {
+        const id = btn.dataset.id;
+        const n = D.notes.find((x) => x.id === id);
+        if (!n) break;
+        confirmDialog({ title: '删除这道收藏？', message: '删除后无法恢复，但原对话不会受影响。', confirmLabel: '删除收藏', danger: true, onConfirm: () => { closeModal(); deleteNoteConfirmed(id); } });
+        break;
+      }
+      case 'practice-note': practiceFromNote(btn.dataset.id); break;
+      case 'toggle-key': {
+        const input = $('#setApiKey');
+        if (input) {
+          const show = input.type === 'password';
+          input.type = show ? 'text' : 'password';
+          btn.innerHTML = I(show ? 'eye' : 'eye');
+          btn.setAttribute('aria-label', show ? '隐藏密钥' : '显示密钥');
+          btn.classList.toggle('on', show);
+        }
+        break;
+      }
+      case 'clear-key': clearLocalKey(); break;
+      case 'test-cloud': testCloudConnection(btn); break;
+      case 'export-data': exportAllData(); break;
+      case 'import-data': { const inp = $('#importInput'); if (inp) inp.click(); break; }
+      case 'clear-conversations':
+        confirmDialog({ title: '清空所有对话？', message: '所有对话记录会从本机删除，错题本会保留。此操作无法撤销。', confirmLabel: '清空对话', danger: true, onConfirm: () => { closeModal(); clearAllConversations(); } });
+        break;
+      case 'clear-all-data':
+        confirmDialog({ title: '重置全部本地数据？', message: '所有对话、错题本和偏好设置都会清空，且无法恢复。如果还想保留，请先取消并导出备份。', confirmLabel: '全部重置', danger: true, onConfirm: () => { closeModal(); resetAllData(); } });
+        break;
+      default: break;
+    }
+  }
+
+  /* ---------------- 事件监听 ---------------- */
+  function bindEvents() {
+    document.addEventListener('click', onDocumentClick);
+
+    const composerInput = (e) => {
+      if (e.target && e.target.id === 'composer') {
+        const conv = getActiveConv(); if (!conv) return;
+        const draft = getDraft(conv.id);
+        draft.text = e.target.value;
+        autosize(e.target);
+        refreshSendButton();
+        return;
+      }
+      if (e.target && e.target.id === 'historySearch') { state.historyQuery = e.target.value; renderHistory(); return; }
+      if (e.target && e.target.id === 'notesSearch') { state.notesQuery = e.target.value; renderNotesList(); return; }
+    };
+    document.addEventListener('input', composerInput);
+
+    document.addEventListener('keydown', (e) => {
+      if (state.modal) {
+        if (e.key === 'Escape') { e.preventDefault(); closeModal(); return; }
+        if (e.key === 'Tab') {
+          const layer = $('#modalLayer');
+          const focusables = layer ? $$('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])', layer).filter((el) => el.offsetParent !== null || el === document.activeElement) : [];
+          if (!focusables.length) { e.preventDefault(); return; }
+          const first = focusables[0], last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !layer.contains(document.activeElement))) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && (document.activeElement === last || !layer.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
+        }
+        return;
+      }
+      const targetEl = e.target && e.target.nodeType === 1 ? e.target : null;
+      if (targetEl && targetEl.matches('[role="button"][data-action]') && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        targetEl.click();
+        return;
+      }
+      const shortcutMod = e.ctrlKey || e.metaKey;
+      if (shortcutMod && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        startNewChat((getActiveConv() && getActiveConv().mode) || D.settings.mode || 'solve');
+        return;
+      }
+      if (shortcutMod && e.key === '/') {
+        e.preventDefault();
+        if (state.page !== 'chat') requestMode(D.settings.mode || 'solve');
+        const ta = $('#composer'); if (ta) ta.focus();
+        return;
+      }
+      if (e.target && e.target.id === 'composer') {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          if (!activeStream) submitMessage();
+        }
+        if (e.key === 'Escape') { e.preventDefault(); if (activeStream) stopStream(); }
+        return;
+      }
+      if (e.key === 'Escape') { if (document.body.classList.contains('sidebar-open')) { e.preventDefault(); closeSidebar(); } return; }
+    });
+
+    const fileInput = $('#fileInput');
+    if (fileInput) fileInput.addEventListener('change', () => { addImageFiles(fileInput.files); fileInput.value = ''; });
+    const importInput = $('#importInput');
+    if (importInput) importInput.addEventListener('change', async () => {
+      const file = importInput.files && importInput.files[0];
+      importInput.value = '';
+      if (!file) return;
+      if (file.size > 40 * 1024 * 1024) { showToast('备份文件超过 40MB，无法导入。', 'error'); return; }
+      try { const text = await file.text(); importAllDataFromText(text); }
+      catch (e) { showToast('读取备份文件失败。', 'error'); }
+    });
+
+    let dragDepth = 0;
+    const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+    const hideDrop = () => { dragDepth = 0; const ov = $('#dropOverlay'); if (ov) { ov.classList.remove('on'); ov.setAttribute('aria-hidden', 'true'); } };
+    window.addEventListener('dragenter', (e) => {
+      if (!hasFiles(e) || state.page !== 'chat' || state.modal) return;
+      e.preventDefault(); dragDepth++; const ov = $('#dropOverlay'); if (ov) { ov.classList.add('on'); ov.setAttribute('aria-hidden', 'false'); }
+    });
+    window.addEventListener('dragover', (e) => {
+      if (!hasFiles(e) || state.page !== 'chat' || state.modal) return;
+      e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
+    });
+    window.addEventListener('dragleave', (e) => {
+      if (!hasFiles(e)) return;
+      if (dragDepth > 0) dragDepth--;
+      if (dragDepth <= 0) hideDrop();
+    });
+    window.addEventListener('drop', (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); hideDrop();
+      if (state.page !== 'chat' || state.modal) return;
+      const files = Array.from(e.dataTransfer.files || []).filter((f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(f.name || ''));
+      if (!files.length) { showToast('请拖入 PNG、JPG、WebP 或 GIF 图片。'); return; }
+      addImageFiles(files);
+    });
+    window.addEventListener('paste', (e) => {
+      if (state.page !== 'chat' || state.modal) return;
+      const target = e.target;
+      if (target && target.id === 'setApiKey') return;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') && target.id !== 'composer' && target.id !== 'historySearch' && target.id !== 'notesSearch') return;
+      const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+      const files = items.filter((it) => it.kind === 'file' && it.type.startsWith('image/')).map((it) => it.getAsFile()).filter(Boolean);
+      if (files.length) {
+        e.preventDefault();
+        addImageFiles(files);
+      }
+    });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) persistNow(); });
+    window.addEventListener('pagehide', () => { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; Store.saveNow(D).catch(() => {}); } });
+  }
+
+  /* ---------------- 启动 ---------------- */
+  async function init() {
+    try {
+      const savedTheme = localStorage.getItem('zhiwei.theme');
+      if (savedTheme) document.documentElement.dataset.theme = resolvedTheme(savedTheme);
+    } catch (e) { /* ignore */ }
+    try { D = await Store.load(); }
+    catch (e) { D = Store.makeDefaultState(); showToast('读取本地数据失败，本次会以空白状态启动。', 'error'); }
+    applyTheme(D.settings.theme, { persist: false });
+    applyReading(D.settings.reading);
+    $$('[data-icon]').forEach((el) => { el.innerHTML = I(el.dataset.icon); });
+    const qp = new URLSearchParams(location.search);
+    const bootMode = qp.get('mode');
+    const bootPage = qp.get('page');
+    if (bootPage === 'notes') state.page = 'notes';
+    if (bootMode === 'solve' || bootMode === 'chat') {
+      D.conversations = D.conversations.filter((c) => c.messages.length > 0);
+      D.activeId = null;
+      D.settings.mode = bootMode;
+      state.page = 'chat';
+    }
+    if (qp.has('mode') || qp.has('page')) {
+      try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
+    }
+    pruneOtherEmpties(null);
+    ensureActiveConversation();
+    bindEvents();
+    renderAll();
+    updateThemeButtons();
+    refreshBackend().then(() => { renderSidebar(); });
+    const boot = $('#boot');
+    if (boot) { boot.classList.add('done'); setTimeout(() => boot.remove(), 480); }
+    if ('serviceWorker' in navigator) {
+      const registerSW = () => { navigator.serviceWorker.register('./sw.js').catch(() => { /* offline shell optional */ }); };
+      if (document.readyState === 'complete') registerSW();
+      else window.addEventListener('load', registerSW, { once: true });
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

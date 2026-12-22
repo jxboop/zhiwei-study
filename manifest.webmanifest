@@ -1,0 +1,37 @@
+{
+  "name": "知微 · 数学学习助手",
+  "short_name": "知微",
+  "description": "接入北辰 GPT-6.3 Astra 的数学解题与学习聊天助手：支持图片识题、分步推导、LaTeX 公式与错题回顾。",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#f3f0e7",
+  "theme_color": "#0f4a40",
+  "categories": ["education", "productivity", "utilities"],
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    {
+      "name": "开始讲题",
+      "short_name": "讲题",
+      "description": "新建一段讲题对话",
+      "url": "./?mode=solve",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "打开错题本",
+      "short_name": "错题本",
+      "description": "复习收藏的题目",
+      "url": "./?page=notes",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

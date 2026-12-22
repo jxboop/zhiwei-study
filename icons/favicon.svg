@@ -1,0 +1,35 @@
+
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b6a5c"/>
+      <stop offset="0.55" stop-color="#0f4a40"/>
+      <stop offset="1" stop-color="#092c28"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.82" cy="0.14" r="0.75">
+      <stop offset="0" stop-color="#9be2ca" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#9be2ca" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="warm" cx="0.12" cy="0.92" r="0.62">
+      <stop offset="0" stop-color="#e2a64c" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#e2a64c" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="clip"><rect width="512" height="512" rx="118"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect width="512" height="512" fill="url(#bg)"/>
+    <rect width="512" height="512" fill="url(#glow)"/>
+    <rect width="512" height="512" fill="url(#warm)"/>
+    <g opacity="0.10" stroke="#fff" stroke-width="1.2">
+      <line x1="52" y1="0" x2="52" y2="512"/><line x1="103" y1="0" x2="103" y2="512"/><line x1="154" y1="0" x2="154" y2="512"/><line x1="205" y1="0" x2="205" y2="512"/><line x1="256" y1="0" x2="256" y2="512"/><line x1="307" y1="0" x2="307" y2="512"/><line x1="358" y1="0" x2="358" y2="512"/><line x1="409" y1="0" x2="409" y2="512"/><line x1="460" y1="0" x2="460" y2="512"/>
+      <line x1="0" y1="52" x2="512" y2="52"/><line x1="0" y1="103" x2="512" y2="103"/><line x1="0" y1="154" x2="512" y2="154"/><line x1="0" y1="205" x2="512" y2="205"/><line x1="0" y1="256" x2="512" y2="256"/><line x1="0" y1="307" x2="512" y2="307"/><line x1="0" y1="358" x2="512" y2="358"/><line x1="0" y1="409" x2="512" y2="409"/><line x1="0" y1="460" x2="512" y2="460"/>
+    </g>
+    <g transform="translate(256 256) scale(1) translate(-256 -256)">
+      <path d="M330 128 C300 102 268 118 257 164 C246 210 247 257 228 305 C211 348 178 380 142 358"
+            fill="none" stroke="#F8F3E7" stroke-width="38" stroke-linecap="round"/>
+      <path d="M122 264 H386" fill="none" stroke="#F4C166" stroke-width="32" stroke-linecap="round"/>
+      <circle cx="386" cy="126" r="17" fill="#F4C166"/>
+      <circle cx="130" cy="388" r="8" fill="#F8F3E7" opacity="0.65"/>
+    </g>
+  </g>
+</svg>
