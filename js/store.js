@@ -87,7 +87,7 @@
     if (!raw || typeof raw !== 'object') return null;
     const created = toTime(raw.createdAt, now);
     const messages = Array.isArray(raw.messages)
-      ? raw.messages.map((m, i) => normalizeMessage(m, created + i)).filter(Boolean).slice(0, 500)
+      ? raw.messages.map((m, i) => normalizeMessage(m, created + i)).filter(Boolean)
       : [];
     return {
       id: String(raw.id || uid('conv')),
@@ -145,7 +145,11 @@
       }
     }
     base.activeId = base.conversations.some((c) => c.id === raw.activeId) ? raw.activeId : null;
-    if (raw.meta && typeof raw.meta === 'object') base.meta.createdAt = toTime(raw.meta.createdAt, now);
+    if (raw.meta && typeof raw.meta === 'object') {
+      base.meta.createdAt = toTime(raw.meta.createdAt, now);
+      base.meta.revision = Number.isFinite(Number(raw.meta.revision)) ? Math.max(0, Number(raw.meta.revision)) : 0;
+      base.meta.updatedAt = toTime(raw.meta.updatedAt, base.meta.createdAt);
+    }
     return base;
   }
 
@@ -184,26 +188,34 @@
   }
 
   async function load() {
-    let raw = null;
-    try {
-      raw = await idbGet();
-    } catch (e) {
-      try { raw = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch (e2) { raw = null; }
+    let idbRaw = null;
+    let idbFailed = false;
+    try { idbRaw = await idbGet(); } catch (e) { idbFailed = true; }
+    let localRaw = null;
+    try { localRaw = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch (e) { localRaw = null; }
+    const rev = (x) => Number(x && x.meta && x.meta.revision) || 0;
+    let chosen = idbRaw;
+    // IndexedDB 写入曾失败、localStorage 兜底更新过时，不能再用旧的 IndexedDB 状态覆盖较新数据
+    if (localRaw && (!idbRaw || rev(localRaw) > rev(idbRaw))) {
+      chosen = localRaw;
+      if (!idbFailed) { try { await idbSet(localRaw); } catch (e) { /* 下次再同步 */ } }
     }
-    if (!raw) {
-      try { raw = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch (e) { raw = null; }
-    }
-    return normalizeState(raw);
+    return normalizeState(chosen);
   }
 
   async function saveNow(state) {
     const plain = JSON.parse(JSON.stringify(state));
+    const previous = plain.meta && typeof plain.meta === 'object' ? plain.meta : {};
+    const now = Date.now();
+    plain.meta = { ...previous, createdAt: toTime(previous.createdAt, now), updatedAt: now, revision: (Number(previous.revision) || 0) + 1 };
     try {
       await idbSet(plain);
+      if (state.meta && typeof state.meta === 'object') state.meta = plain.meta;
       return 'indexeddb';
     } catch (e) {
       try {
         localStorage.setItem(LS_KEY, JSON.stringify(plain));
+        if (state.meta && typeof state.meta === 'object') state.meta = plain.meta;
         return 'localstorage';
       } catch (e2) {
         throw new Error('本地存储空间不足，请导出备份后清理旧对话或图片。');

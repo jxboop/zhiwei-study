@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.1.1';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -36,6 +36,38 @@
   const runningJobs = new Map(); // jobId -> stream（电脑端后台思考任务）
   const jobByConv = new Map();   // convId -> stream
   const resumeInFlight = new Set();
+  const PENDING_JOBS_KEY = 'zhiwei.pending.jobs.v1';
+  // 轻量恢复索引：即使整库 IndexedDB 写盘很慢/失败，jobId 也能同步存进 localStorage，刷新后仍可接续
+  function readPendingJobs() {
+    try { const o = JSON.parse(localStorage.getItem(PENDING_JOBS_KEY) || '{}'); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { return {}; }
+  }
+  function rememberPendingJob(jobId, convId, msgId) {
+    try { const o = readPendingJobs(); o[jobId] = { convId, msgId, at: Date.now() }; localStorage.setItem(PENDING_JOBS_KEY, JSON.stringify(o)); } catch (e) { /* ignore */ }
+  }
+  function forgetPendingJob(jobId) {
+    try { const o = readPendingJobs(); if (o[jobId]) { delete o[jobId]; localStorage.setItem(PENDING_JOBS_KEY, JSON.stringify(o)); } } catch (e) { /* ignore */ }
+  }
+  function restorePendingJobRefs(stateObj) {
+    const o = readPendingJobs();
+    let changed = false;
+    for (const [jobId, e] of Object.entries(o)) {
+      if (!e || Date.now() - Number(e.at || 0) > 7 * 24 * 3600 * 1000) { delete o[jobId]; continue; }
+      const conv = (stateObj.conversations || []).find((c) => c.id === e.convId);
+      if (!conv) { delete o[jobId]; continue; }
+      const msgs = conv.messages || (conv.messages = []);
+      let msg = msgs.find((m) => m.id === e.msgId);
+      if (!msg) {
+        msg = { id: String(e.msgId || uid('msg')), role: 'assistant', content: '', createdAt: Number(e.at) || Date.now(), model: 'gpt-6.3-astra', jobId };
+        msgs.push(msg);
+        changed = true;
+      } else if (msg.role === 'assistant' && !msg.error && !msg.jobId) {
+        msg.jobId = jobId;
+        changed = true;
+      }
+    }
+    try { localStorage.setItem(PENDING_JOBS_KEY, JSON.stringify(o)); } catch (e) { /* ignore */ }
+    return changed;
+  }
   const drafts = new Map();
   let saveTimer = null;
   let toastTimer = null;
@@ -80,6 +112,13 @@
   function apiUrl(p) { return './api/' + String(p || '').replace(/^\/+/, ''); }
   function isClientMode() { return Boolean(state.backend && state.backend.name === 'client'); }
   function clientAi() { return window.ZWClientAI; }
+  function clientDiag(event, data) {
+    try {
+      if (isClientMode()) return;
+      const payload = { version: APP_VERSION, event: String(event || ''), ...(data || {}) };
+      fetch(apiUrl('client-diag'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), keepalive: true }).catch(() => {});
+    } catch (e) { /* diagnostics must never break UI */ }
+  }
   function prettyModel(id) {
     const s = String(id || 'gpt-6.3-astra');
     return s === 'gpt-6.3-astra' ? 'GPT-6.3 Astra' : s;
@@ -235,16 +274,18 @@
             updateModelUI();
             return state.backend;
           }
-        } catch (e) { /* static host returned non-JSON (e.g. 404 page) */ }
+        } catch (e) { /* 非 JSON 响应按异常处理，不静默切换为纯前端配置 */ }
+        state.backend = null;
+        state.backendError = '知微服务返回了无法识别的响应，请刷新重试。';
+        updateModelUI();
+        return null;
       }
       if (res.status !== 404) {
-        // 有 HTTP 响应但不是知微服务：若为网关错误等，提示后端不可用而不是静默切换
-        if (res.status >= 500) {
-          state.backend = null;
-          state.backendError = '知微服务暂时不可用（HTTP ' + res.status + '）。';
-          updateModelUI();
-          return null;
-        }
+        // 已经确定是服务端入口时，401/403/5xx 只代表暂时不可用/需要重新验证，绝不切换成纯前端模式
+        state.backend = null;
+        state.backendError = (res.status === 401 || res.status === 403) ? '需要重新验证访问码，验证后会自动恢复。' : '知微服务暂时不可用（HTTP ' + res.status + '）。';
+        updateModelUI();
+        return null;
       }
     }
     enterClientMode();
@@ -386,7 +427,11 @@
       const lastMsg = c.messages[c.messages.length - 1];
       let snippet = lastMsg ? (lastMsg.role === 'assistant' && lastMsg.error && !lastMsg.content ? '上次回答未完成' : MD.plainText(lastMsg.content || '')) : '';
       if (!snippet && lastMsg && lastMsg.images && lastMsg.images.length) snippet = '[图片]';
-      if (jobByConv.has(c.id)) snippet = '⏳ 后台思考中…切换页面或开新对话不会中断';
+      if (jobByConv.has(c.id)) {
+        const runningStream = jobByConv.get(c.id);
+        snippet = runningStream && runningStream.jobId ? '⏳ 后台思考中…切换页面或开新对话不会中断'
+          : (state.backend && state.backend.capabilities && state.backend.capabilities.jobs ? '⏳ 正在准备后台任务…' : '⏳ 正在生成…');
+      }
       if (snippet.length > 42) snippet = snippet.slice(0, 42) + '…';
       const active = state.page === 'chat' && c.id === D.activeId;
       html += '<div class="hist-row' + (active ? ' active' : '') + (c.pinned ? ' pinned' : '') + '" data-conv-id="' + esc(c.id) + '">' +
@@ -553,11 +598,12 @@
       '<span class="r-label">' + (streaming && !hasContent ? '正在思考…' : '思考过程') + '</span><span class="r-hint">' + (streaming && !hasContent ? '' : '展开查看') + '</span></summary>' +
       '<div class="reasoning-body markdown">' + MD.renderMarkdown(reasoning) + '</div></details>';
   }
-  function renderErrorCard(m, isLast) {
+  function renderErrorCard(m, isLast, conv) {
     if (!m.error) return '';
     const settingsBtn = '<button type="button" class="btn tiny ghost" data-action="open-settings">' + I('sliders') + '检查设置</button>';
     const retryBtn = isLast ? '<button type="button" class="btn tiny primary" data-action="regenerate" data-msg-id="' + esc(m.id) + '">' + I('refresh') + '重试</button>' : '';
-    return '<div class="error-card"><span class="error-icon">' + I('alert') + '</span><div class="error-copy"><b>这次没有答上来</b><p>' + esc(m.error) + '</p></div><div class="error-actions">' + retryBtn + settingsBtn + '</div></div>';
+    const continueBtn = isLast && conv ? '<button type="button" class="btn tiny soft" data-action="continue-new" data-conv-id="' + esc(conv.id) + '" title="保留原对话不动，只带最近一道题和最近一张图开新对话继续">' + I('arrowRight') + '用新对话继续</button>' : '';
+    return '<div class="error-card"><span class="error-icon">' + I('alert') + '</span><div class="error-copy"><b>这次没有答上来</b><p>' + esc(m.error) + '</p></div><div class="error-actions">' + retryBtn + continueBtn + settingsBtn + '</div></div>';
   }
   function renderFollowups(mode) {
     return '<div class="followups"><span class="followup-label">' + I('spark') + '接着问</span>' + (FOLLOWUPS[mode] || FOLLOWUPS.solve).map((t) =>
@@ -583,6 +629,7 @@
         '<button type="button" data-action="save-note" data-msg-id="' + esc(m.id) + '" class="' + (saved ? 'saved' : '') + '" title="' + (saved ? '移出错题本' : '收入错题本') + '">' + I('bookmark') + '<span>' + (saved ? '已收藏' : '错题本') + '</span></button>' +
         retry + '</div></div>';
       if (m.finishReason === 'length') foot += '<div class="msg-note">' + I('info') + '达到模型自身的输出长度限制，回答可能还没写完；可以发送「继续」让它接着写。</div>';
+      if (m.finishReason === 'incomplete') foot += '<div class="msg-note">' + I('info') + '回答传输提前结束，已保留收到的部分，内容可能不完整。</div>';
       if (m.stopped) foot += '<div class="msg-note">' + I('info') + '已停止生成，保留当前内容。</div>';
       if (isLast && !m.error && !m.stopped) foot += renderFollowups(conv.mode);
     } else if (!m.error && !streaming) {
@@ -594,7 +641,7 @@
       '<div class="assistant-head"><span class="assistant-name">知微</span><span class="assistant-tag">' + (conv.mode === 'solve' ? '讲题' : '畅聊') + '</span></div>' +
       '<div class="reasoning-slot">' + reasoningHtml + '</div>' +
       '<div class="md-body markdown' + (!hasContent ? ' is-pending' : '') + '">' + (hasContent ? body : (streaming && !m.reasoning ? '<div class="typing-indicator"><span></span><span></span><span></span><em>' + (conv.mode === 'solve' ? '正在读题、理清思路' : '知微正在想') + '</em></div>' : '')) + '</div>' +
-      '<div class="msg-error-slot">' + (m.error ? renderErrorCard(m, isLast) : '') + '</div>' +
+      '<div class="msg-error-slot">' + (m.error ? renderErrorCard(m, isLast, conv) : '') + '</div>' +
       '<div class="assistant-foot-slot">' + foot + '</div>' +
       '</div></article>';
   }
@@ -731,11 +778,20 @@
 
   /* ---------------- 图片处理 ---------------- */
   const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif', 'image/bmp'];
-  function loadImageElement(url) {
+  function loadImageElement(url, timeoutMs = 10000) {
     return new Promise((resolve, reject) => {
       const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('这张图片打不开，请换一张图片。'));
+      let settled = false;
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        img.onload = null; img.onerror = null;
+        fn(value);
+      };
+      const timer = setTimeout(() => finish(reject, new Error('图片解码超时，请重试或换一张图片。')), timeoutMs);
+      img.onload = () => finish(resolve, img);
+      img.onerror = () => finish(reject, new Error('这张图片打不开，请换一张图片。'));
       img.src = url;
     });
   }
@@ -797,6 +853,7 @@
           }
         }
       } catch (e) { ctxDataUrl = ''; }
+      try { canvas.width = 0; canvas.height = 0; } catch (e) { /* ignore */ }
       return { id: uid('img'), name, dataUrl, width: cw, height: ch, ...(ctxDataUrl && ctxDataUrl.length < dataUrl.length ? { ctxDataUrl } : {}) };
     } finally {
       URL.revokeObjectURL(url);
@@ -894,14 +951,26 @@
     }
     return n;
   }
+  // 线上传输只带 role/content/images[].dataUrl；图片 id、ctxDataUrl 等内部字段绝不随请求重复上传
+  function toWireMessages(payload) {
+    return payload.map((m) => ({
+      role: m.role, content: m.content || '',
+      ...(m.images && m.images.length ? { images: m.images.map((img) => ({ dataUrl: img.dataUrl })) } : {}),
+    }));
+  }
+  function buildWireBody(mode, messages) {
+    return JSON.stringify({ mode, messages: toWireMessages(messages) });
+  }
   async function downscaleDataUrl(dataUrl, maxDim, quality) {
+    let img = null;
+    let canvas = null;
     try {
-      const img = await loadImageElement(dataUrl);
+      img = await loadImageElement(dataUrl, 4000);
       const w0 = img.naturalWidth || img.width, h0 = img.naturalHeight || img.height;
       if (!w0 || !h0) return '';
       const scale = Math.min(1, maxDim / Math.max(w0, h0));
       const cw = Math.max(1, Math.round(w0 * scale)), ch = Math.max(1, Math.round(h0 * scale));
-      const canvas = document.createElement('canvas');
+      canvas = document.createElement('canvas');
       const ctx = canvas.getContext('2d');
       if (!ctx) return '';
       canvas.width = cw; canvas.height = ch;
@@ -910,10 +979,23 @@
       const out = canvas.toDataURL('image/jpeg', quality);
       return out && out.length < dataUrl.length ? out : '';
     } catch (e) { return ''; }
+    finally {
+      try { if (img) img.src = ''; } catch (e) { /* ignore */ }
+      try { if (canvas) { canvas.width = 0; canvas.height = 0; } } catch (e) { /* ignore */ }
+    }
+  }
+  function throwIfCancelled(stream) {
+    if (stream && (stream.cancelRequested || stream.abortKind === 'user' || (stream.controller && stream.controller.signal.aborted))) {
+      const e = new Error('已停止生成。');
+      e.name = 'AbortError';
+      e.code = 'aborted';
+      throw e;
+    }
   }
   // 长对话默认携带全部文字与图片；只有多图导致请求过大时，才把「较早」的图片换成轻量上下文副本，
   // 最近两条带图消息始终保持原清晰度；全部文字和图片条目都保留，只有在超过 28MB 传输上限时才省略最老的图片并注明。
   async function optimizeHistoryPayload(payload, stream) {
+    throwIfCancelled(stream);
     let total = payloadCharSize(payload);
     if (total <= 5_000_000) return payload;
     const imageMsgs = [];
@@ -921,6 +1003,12 @@
     if (imageMsgs.length <= 2) return payload;
     const keepFull = new Set(imageMsgs.slice(-2).map((x) => x.idx));
     const older = imageMsgs.filter((x) => !keepFull.has(x.idx));
+    const optStarted = Date.now();
+    // 手机解码大图可能非常慢甚至永不回调：单张 4 秒超时（loadImageElement）+ 本轮总预算 15 秒；
+    // 本轮无法处理的「较早图片」从本次请求中省略并写明原因，保证任务一定能发出去；本地原图与全部文字不动。
+    const OPT_BUDGET_MS = 15000;
+    const totalImages = older.reduce((n, x) => n + x.m.images.length, 0);
+    let seenImages = 0;
     const setStatus = (text) => {
       if (!stream) return;
       stream.assistant.statusText = text;
@@ -928,14 +1016,26 @@
     };
     setStatus('正在整理长对话的较早图片…');
     let touched = 0;
+    let dropped = 0;
+    const notedMsgs = new Set();
+    const failedOld = [];
+    const noteDropped = (m) => {
+      if (notedMsgs.has(m)) return;
+      notedMsgs.add(m);
+      m.content = (m.content ? m.content + '\n' : '') + '[较早的图片本次未能压缩发送；原图仍完整保存在本地对话中]';
+    };
     // 第一轮：优先使用上传时生成的轻量副本（960px / JPEG 0.7）；旧历史里的图片按需生成并缓存
     for (const { m } of older) {
       for (const img of m.images) {
+        throwIfCancelled(stream);
+        seenImages++;
+        setStatus('正在整理长对话的较早图片（' + seenImages + '/' + totalImages + '）…');
         if (!img.ctxDataUrl) {
           const cached = img.id && state.imageCtxCache ? state.imageCtxCache.get(img.id) : '';
           if (cached) img.ctxDataUrl = cached;
-          else {
+          else if (Date.now() - optStarted < OPT_BUDGET_MS) {
             const made = await downscaleDataUrl(img.dataUrl, 960, 0.7);
+            throwIfCancelled(stream);
             if (made) { img.ctxDataUrl = made; if (img.id && state.imageCtxCache) state.imageCtxCache.set(img.id, made); }
           }
         }
@@ -943,17 +1043,32 @@
           total += img.ctxDataUrl.length - img.dataUrl.length;
           img.dataUrl = img.ctxDataUrl;
           touched++;
+        } else if (!img.ctxDataUrl) {
+          // 没有可用的轻量副本（解码失败/超时/超出本轮预算）：不把原始大图硬塞进请求，否则手机上传会再次卡死
+          failedOld.push({ m, img });
         }
       }
     }
+    for (const { m, img } of failedOld) {
+      const idx = m.images.indexOf(img);
+      if (idx < 0) continue;
+      total -= (img.dataUrl || '').length;
+      m.images.splice(idx, 1);
+      noteDropped(m);
+      dropped++;
+    }
     // 第二轮：如果还是偏大，再把较早图片降一级（仍保留图片，不丢消息）
     const limits = [[720, 0.62], [560, 0.56], [420, 0.5]];
-    for (let level = 0; level < limits.length && total > 4_000_000; level++) {
+    let outOfTime = false;
+    for (let level = 0; level < limits.length && total > 4_000_000 && !outOfTime; level++) {
       const [edge, quality] = limits[level];
       setStatus('长对话图片较多，正在进一步压缩较早的图片…');
       for (const { m } of older) {
         for (const img of m.images) {
+          throwIfCancelled(stream);
+          if (Date.now() - optStarted >= OPT_BUDGET_MS) { outOfTime = true; break; }
           const made = await downscaleDataUrl(img.dataUrl, edge, quality);
+          throwIfCancelled(stream);
           if (made && made.length < img.dataUrl.length) {
             total += made.length - img.dataUrl.length;
             img.dataUrl = made;
@@ -961,22 +1076,21 @@
             touched++;
           }
         }
+        if (outOfTime) break;
       }
     }
     // 最后保底：仍超过 28MB 时，从最老的图片开始省略，并明确写入文字说明（文字与本地原图均不丢）
     if (total > 28_000_000) {
       setStatus('长对话内容非常多，正在精简最早期的图片附件…');
       for (const { m } of older) {
+        throwIfCancelled(stream);
         if (total <= 28_000_000) break;
-        for (const img of m.images) total -= (img.dataUrl || '').length;
+        for (const img of m.images) { total -= (img.dataUrl || '').length; dropped++; }
         m.images = [];
-        m.content = (m.content ? m.content + '\n' : '') + '[较早的图片因单次传输上限未随本次请求发送；原图仍完整保存在本地对话中]';
+        noteDropped(m);
       }
     }
-    if (touched > 0 && total > 26_000_000) {
-      // 极端情况仍超限：提示用户，但继续发送已压缩内容
-      showToast('长对话内容非常大，已自动精简部分较早的图片附件', 'info');
-    }
+    if (dropped > 0) showToast('长对话已优化：本次有 ' + dropped + ' 张较早的图片未随请求发送（已在原位置注明）；原图仍保存在本地。', 'info');
     stream && (stream.assistant.statusText = '');
     return payload;
   }
@@ -999,8 +1113,8 @@
     const isOverride = textOverride != null;
     const text = String(isOverride ? textOverride : draft.text).trim();
     let images;
-    if (opts.imagesOverride) images = opts.imagesOverride.map((img) => ({ id: img.id || uid('img'), name: img.name || '题目图片', dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0 })).filter((img) => /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(img.dataUrl)).slice(0, 4);
-    else images = isOverride ? [] : draft.images.filter((i) => !i.loading).map((img) => ({ id: img.id, name: img.name, dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0 }));
+    if (opts.imagesOverride) images = opts.imagesOverride.map((img) => ({ id: img.id || uid('img'), name: img.name || '题目图片', dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0, ...(img.ctxDataUrl ? { ctxDataUrl: img.ctxDataUrl } : {}) })).filter((img) => /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(img.dataUrl)).slice(0, 4);
+    else images = isOverride ? [] : draft.images.filter((i) => !i.loading).map((img) => ({ id: img.id, name: img.name, dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0, ...(img.ctxDataUrl ? { ctxDataUrl: img.ctxDataUrl } : {}) }));
     if (!text && !images.length) {
       showToast(conv.mode === 'solve' ? '先输入题目，或添加一张题目图片。' : '想聊点什么？输入文字或添加图片。');
       const ta = $('#composer'); if (ta) ta.focus();
@@ -1029,10 +1143,22 @@
     };
     conv.messages.push(assistant);
     conv.updatedAt = now;
-    const payload = buildHistoryPayload(conv, assistant.id);
+    let payload;
+    try {
+      payload = buildHistoryPayload(conv, assistant.id);
+    } catch (err) {
+      assistant.error = '整理对话上下文时出错：' + ((err && err.message) || '未知错误');
+      assistant.errorCode = 'context_error';
+      clientDiag('build-payload-error', { phase: 'preparing', code: assistant.errorCode, message: (err && err.message) || '', stack: (err && err.stack) || '' });
+      persistSoon();
+      renderTopbar(); renderSidebar(); renderChatPage();
+      return;
+    }
     const controller = new AbortController();
-    const stream = { convId: conv.id, msgId: assistant.id, controller, conv, assistant, paintScheduled: false, done: null };
+    const stream = { convId: conv.id, msgId: assistant.id, controller, conv, assistant, paintScheduled: false, done: null, cancelRequested: false };
     activeStream = stream;
+    // 发送的同步阶段就登记会话级任务：图片整理、提交后台任务期间切换会话/停止/清空也能找到它
+    jobByConv.set(conv.id, stream);
     state.autoScroll = true;
     state.symbolsOpen = false;
     persistSoon();
@@ -1130,6 +1256,9 @@
   /* ---------------- 电脑端后台任务：轮询快照 + 重连 ---------------- */
   function applyJobSnapshot(stream, job) {
     if (!stream || !job) return;
+    const key = [job.status, job.updatedAt, job.model, (job.content || '').length, (job.reasoning || '').length, job.statusText || ''].join('|');
+    if (stream.lastSnapshotKey === key) return;
+    stream.lastSnapshotKey = key;
     const a = stream.assistant;
     if (typeof job.content === 'string' && job.content !== a.content) a.content = job.content;
     if (typeof job.reasoning === 'string' && job.reasoning !== a.reasoning) a.reasoning = job.reasoning;
@@ -1140,11 +1269,6 @@
       a.statusText = '';
     }
     scheduleStreamPaint(stream);
-    const now = Date.now();
-    if (job.status === 'running' && now - (stream.lastPartialPersist || 0) > 1800 && D.conversations.includes(stream.conv)) {
-      stream.lastPartialPersist = now;
-      persistSoon(200);
-    }
   }
   function waitForJob(stream) {
     return new Promise((resolve, reject) => {
@@ -1152,7 +1276,6 @@
       let finished = false;
       let polling = false;
       let again = false;
-      let fails = 0;
       const cleanup = () => { if (timer) { clearTimeout(timer); timer = null; } stream.jobPollNow = null; stream.jobWaiter = null; };
       const finish = (err, job) => {
         if (finished) return;
@@ -1169,8 +1292,14 @@
         if (finished) return;
         if (polling) { again = true; return; }
         polling = true;
+        const ctl = new AbortController();
+        const timeout = setTimeout(() => { try { ctl.abort(); } catch (e) { /* ignore */ } }, 10000);
         try {
-          const res = await fetch(apiUrl('jobs/' + encodeURIComponent(stream.jobId)), { cache: 'no-store' });
+          // 用户已点停止但当时可能断网：每次轮询前都补发一次取消请求，直到电脑端确认 cancelled
+          if (stream.cancelRequested) {
+            try { await fetch(apiUrl('jobs/' + encodeURIComponent(stream.jobId) + '/cancel'), { method: 'POST', signal: ctl.signal }); } catch (e) { /* 下一轮再试 */ }
+          }
+          const res = await fetch(apiUrl('jobs/' + encodeURIComponent(stream.jobId)), { cache: 'no-store', signal: ctl.signal });
           if (res.status === 404) {
             const e = new Error('后台任务不存在或已过期，请点击重试。');
             e.code = 'job_not_found';
@@ -1181,9 +1310,10 @@
           if (!res.ok || !data.ok) {
             const e = new Error((data.error && data.error.message) || ('读取后台进度失败（HTTP ' + res.status + '）'));
             e.code = (data.error && data.error.code) || 'job_poll_error';
+            e.httpStatus = res.status;
+            e.transient = res.status >= 500 || res.status === 429 || res.status === 408 || res.status === 401 || res.status === 403;
             throw e;
           }
-          fails = 0;
           const job = data.job;
           applyJobSnapshot(stream, job);
           if (job.status === 'done') { finish(null, job); return; }
@@ -1198,24 +1328,24 @@
             e.name = 'AbortError';
             finish(e); return;
           }
-          schedule(600);
+          schedule(document.hidden ? 2000 : 800);
         } catch (err) {
           if (err && err.fatal) { finish(err); return; }
-          if (!document.hidden) fails++; else fails = 0;
-          if (fails >= 60) {
-            const e = new Error('暂时连不上电脑端服务，未能获取后台回答。请确认电脑和知微仍在运行，回到页面后会自动重连。');
-            e.code = 'network';
-            finish(e); return;
-          }
-          schedule(document.hidden ? 3000 : 1200);
+          // 连接失败绝不删除 jobId、绝不判定生成失败：电脑端任务仍在运行，回到前台/联网后自动重连
+          stream.reconnecting = true;
+          if (stream.cancelRequested) stream.assistant.statusText = '已请求停止，等待电脑端确认…';
+          else if (err && (err.httpStatus === 401 || err.httpStatus === 403)) stream.assistant.statusText = '需要重新验证访问码，验证后会自动继续（后台任务仍在运行）…';
+          else stream.assistant.statusText = '暂时连不上电脑端，后台任务仍在运行；联网后会自动重连…';
+          try { scheduleStreamPaint(stream); } catch (e) { /* ignore */ }
+          schedule(document.hidden ? 4000 : 1500);
         } finally {
+          clearTimeout(timeout);
           polling = false;
           if (again && !finished) { again = false; tick(); }
         }
       };
       stream.jobPollNow = () => {
         if (finished) return;
-        fails = 0;
         if (timer) { clearTimeout(timer); timer = null; }
         if (polling) { again = true; return; }
         tick();
@@ -1235,6 +1365,7 @@
   }
   function cancelJobStream(stream) {
     if (!stream) return;
+    stream.cancelRequested = true;
     stream.abortKind = 'user';
     try { stream.controller.abort(); } catch (e) { /* ignore */ }
     if (stream.jobId) {
@@ -1242,7 +1373,9 @@
     }
   }
   function cancelAllJobs() {
-    for (const s of [...runningJobs.values()]) cancelJobStream(s);
+    const all = new Set([...jobByConv.values(), ...runningJobs.values()]);
+    if (activeStream) all.add(activeStream);
+    for (const s of all) cancelJobStream(s);
     runningJobs.clear();
     jobByConv.clear();
     activeStream = null;
@@ -1274,6 +1407,7 @@
         }
       }
     } finally {
+      if (stream.jobId) forgetPendingJob(stream.jobId);
       detachJobStream(stream);
       if (D.conversations.includes(conv)) { conv.updatedAt = Date.now(); persistSoon(20); }
       renderTopbar(); renderSidebar();
@@ -1286,20 +1420,23 @@
     let changed = false;
     for (const conv of (D.conversations || [])) {
       for (const msg of (conv.messages || [])) {
-        if (!msg || msg.role !== 'assistant' || !msg.jobId || msg.error) continue;
+        if (!msg || msg.role !== 'assistant' || !msg.jobId || (msg.error && msg.errorCode !== 'needs_node')) continue;
         if (runningJobs.has(msg.jobId) || resumeInFlight.has(msg.jobId)) continue;
         const jobId = msg.jobId;
         if (!supported) {
-          delete msg.jobId;
-          msg.error = '电脑端后台任务无法在当前模式接续，请点击重试。';
-          msg.errorCode = 'interrupted';
-          changed = true;
+          // 不在纯前端/暂时不可用模式下删除恢复凭据；回到支持 Jobs 的电脑端仍可继续
+          if (msg.errorCode !== 'needs_node') {
+            msg.error = '这个后台任务需要在电脑端旧版服务上继续；当前模式无法接续，原任务编号已保留。';
+            msg.errorCode = 'needs_node';
+            changed = true;
+          }
           continue;
         }
+        if (msg.error && msg.errorCode === 'needs_node') { delete msg.error; delete msg.errorCode; changed = true; }
         resumeInFlight.add(jobId);
         let job = null;
         try {
-          const res = await fetch(apiUrl('jobs/' + encodeURIComponent(jobId)), { cache: 'no-store' });
+          const res = await fetch(apiUrl('jobs/' + encodeURIComponent(jobId)), { cache: 'no-store', signal: AbortSignal.timeout(10000) });
           const data = await res.json().catch(() => ({}));
           if (res.status === 404) {
             delete msg.jobId;
@@ -1331,6 +1468,9 @@
   }
   async function runStream(stream, payload) {
     const { conv, assistant, controller } = stream;
+    const runStarted = Date.now();
+    stream.phase = 'optimizing';
+    clientDiag('run-start', { phase: 'optimizing', mode: conv.mode, messageCount: conv.messages.length });
     let watchdog = null;
     const armWatchdog = () => {
       if (watchdog) clearTimeout(watchdog);
@@ -1342,33 +1482,59 @@
     armWatchdog();
     try {
       payload = await optimizeHistoryPayload(payload, stream);
+      throwIfCancelled(stream);
+      stream.phase = 'encoding';
+      const wireMessages = toWireMessages(payload);
+      const wireBody = JSON.stringify({ mode: conv.mode, messages: wireMessages });
+      const wireBytes = new Blob([wireBody]).size;
+      clientDiag('phase', { phase: 'submitting', bytes: wireBytes, messageCount: wireMessages.length, elapsedMs: Date.now() - runStarted });
       armWatchdog();
-      assistant.statusText = '正在发送上下文（约 ' + (payloadCharSize(payload) / 1048576).toFixed(1) + ' MB）…';
+      assistant.statusText = '正在发送上下文（约 ' + (wireBytes / 1048576).toFixed(1) + ' MB）…';
       scheduleStreamPaint(stream);
+      throwIfCancelled(stream);
       const useJobs = !isClientMode() && Boolean(state.backend && state.backend.capabilities && state.backend.capabilities.jobs);
       if (useJobs) {
         if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+        throwIfCancelled(stream);
+        stream.phase = 'submitting';
         assistant.statusText = '正在把问题交给电脑端后台思考…';
         scheduleStreamPaint(stream);
-        const res = await fetch(apiUrl('jobs/chat'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: conv.mode, messages: payload }),
-        });
+        let res;
+        try {
+          res = await fetch(apiUrl('jobs/chat'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: wireBody,
+          });
+        } catch (e) {
+          if (stream.cancelRequested || stream.abortKind === 'user' || controller.signal.aborted) { const ae = new Error('已停止生成。'); ae.name = 'AbortError'; ae.code = 'aborted'; throw ae; }
+          throw e;
+        }
         let data = null;
         try { data = await res.json(); } catch (e) { /* ignore */ }
         if (!res.ok || !data || !data.ok) {
+          if (stream.cancelRequested || stream.abortKind === 'user' || controller.signal.aborted) { const ae = new Error('已停止生成。'); ae.name = 'AbortError'; ae.code = 'aborted'; throw ae; }
           const err = new Error((data && data.error && data.error.message) || ('请求失败（HTTP ' + res.status + '）'));
           err.code = (data && data.error && data.error.code) || 'http_error';
           throw err;
         }
         const job = data.job;
+        // 提交期间用户已经点了停止/删除/清空：电脑端可能已经创建任务，必须补发取消，不能留下孤儿任务
+        if (stream.cancelRequested || stream.abortKind === 'user' || controller.signal.aborted) {
+          try { await fetch(apiUrl('jobs/' + encodeURIComponent(job.id) + '/cancel'), { method: 'POST' }); } catch (e) { /* 下一轮由任务清理/过期处理 */ }
+          const ae = new Error('已停止生成。'); ae.name = 'AbortError'; ae.code = 'aborted'; throw ae;
+        }
         stream.jobId = job.id;
         assistant.jobId = job.id;
+        rememberPendingJob(job.id, conv.id, assistant.id);
+        stream.phase = 'persisting';
         runningJobs.set(job.id, stream);
         jobByConv.set(conv.id, stream);
         applyJobSnapshot(stream, job);
-        persistSoon(20);
+        // jobId 已同步写入轻量 localStorage 索引；整库保存放到后台异步做，绝不阻塞轮询/停止/刷新接续
+        persistSoon(30);
+        stream.phase = 'polling';
+        clientDiag('job-created', { phase: 'polling', jobId: job.id, bytes: wireBytes, elapsedMs: Date.now() - runStarted });
         renderSidebar();
         const finalJob = await waitForJob(stream);
         delete assistant.jobId;
@@ -1378,7 +1544,7 @@
         await window.ZWClientAI.streamChat({
           cfg: clientCfg,
           mode: conv.mode,
-          messages: payload,
+          messages: wireMessages,
           signal: controller.signal,
           onEvent: (ev) => { armWatchdog(); handleStreamEvent(ev, stream); },
         });
@@ -1386,7 +1552,7 @@
         const res = await fetch(apiUrl('chat'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: conv.mode, messages: payload }),
+          body: wireBody,
           signal: controller.signal,
         });
         if (!res.ok) {
@@ -1438,12 +1604,17 @@
         if (Number.isFinite(Number(stream.done.latencyMs))) assistant.latencyMs = Number(stream.done.latencyMs);
         if (stream.done.finishReason) assistant.finishReason = String(stream.done.finishReason);
         state.upstreamStatus = { ok: true, at: Date.now() };
-      } else if (!assistant.content) {
+      } else if (assistant.content) {
+        // 传输在服务端 done 事件前结束：保留已收到内容，但明确标记为不完整，避免数学推导被误当作最终答案
+        assistant.finishReason = 'incomplete';
+        state.upstreamStatus = { ok: true, at: Date.now() };
+      } else {
         throw new Error('连接提前结束，没有收到回答，请重试。');
       }
       if (!assistant.content) throw new Error('模型没有返回正文，请重试。');
     } catch (err) {
       assistant.statusText = '';
+      clientDiag('run-error', { phase: stream.phase || 'unknown', code: (err && err.code) || '', name: (err && err.name) || '', message: (err && err.message) || '', stack: (err && err.stack) || '', elapsedMs: Date.now() - runStarted });
       if (stream.abortKind === 'watchdog') {
         assistant.error = '长时间没有收到任何响应，连接可能已断开，已自动停止。请点击「重试」。';
         assistant.errorCode = 'timeout';
@@ -1465,10 +1636,11 @@
     } finally {
       if (watchdog) { clearTimeout(watchdog); watchdog = null; }
       if (stream.jobId) {
+        forgetPendingJob(stream.jobId);
         runningJobs.delete(stream.jobId);
-        if (jobByConv.get(conv.id) === stream) jobByConv.delete(conv.id);
         if (assistant.jobId) delete assistant.jobId;
       }
+      if (jobByConv.get(conv.id) === stream) jobByConv.delete(conv.id);
       if (stream.rafId) { try { cancelAnimationFrame(stream.rafId); } catch (e) { /* ignore */ } stream.rafId = 0; stream.paintScheduled = false; }
       if (activeStream === stream) activeStream = null;
       if (D.conversations.includes(conv)) {
@@ -1478,10 +1650,12 @@
       renderTopbar();
       renderSidebar();
       if (state.page === 'chat' && D.activeId === conv.id) renderChatPage();
+      if (!assistant.error) clientDiag('run-done', { phase: 'done', jobId: stream.jobId || '', elapsedMs: Date.now() - runStarted });
     }
   }
   function stopStream() {
     if (activeStream) {
+      activeStream.cancelRequested = true;
       activeStream.abortKind = 'user';
       activeStream.controller.abort();
       if (activeStream.jobId) {
@@ -1496,6 +1670,7 @@
     }
   }
   function regenerate(msgId) {
+    clientDiag('regenerate-click', { phase: activeStream ? 'busy' : 'ok', messageCount: (getActiveConv() && getActiveConv().messages.length) || 0 });
     if (activeStream) { showToast('正在生成中，请稍候，或先点停止。'); return; }
     const pre = preflightError();
     if (pre) { showToast(pre, 'error'); if (state.backend && !state.backend.config.hasKey) openSettingsModal(); return; }
@@ -1506,6 +1681,51 @@
     conv.messages.splice(idx, 1);
     if (!conv.messages.length || conv.messages[conv.messages.length - 1].role !== 'user') { showToast('找不到对应的问题，请重新提问。'); return; }
     state.autoScroll = true;
+    renderAssistantStart(conv);
+  }
+  async function continueInNewConversation(convId) {
+    if (activeStream) { showToast('正在生成中，请稍候，或先点停止。'); return; }
+    const source = getConv(convId);
+    if (!source) return;
+    const msgs = source.messages || [];
+    // 只取「最后一条成功的 assistant 上下文 + 之后的用户消息（含最近一轮题目图片）」，开一个干净的新对话继续；
+    // 原对话和全部历史完全不动，也不会丢任何内容。
+    let lastAssistant = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'assistant' && !msgs[i].error && msgs[i].content) { lastAssistant = i; break; }
+    }
+    const start = lastAssistant >= 0 ? lastAssistant : Math.max(0, msgs.length - 4);
+    const seed = [];
+    for (let i = start; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (m.role === 'assistant') {
+        if (m.error || !m.content) continue;
+        seed.push({ id: uid('msg'), role: 'assistant', content: m.content, createdAt: Date.now(), model: m.model || 'gpt-6.3-astra' });
+      } else if (m.role === 'user') {
+        seed.push({
+          id: uid('msg'), role: 'user', content: m.content || '', createdAt: Date.now(),
+          ...(m.images && m.images.length ? { images: m.images.map((img) => ({ id: uid('img'), name: img.name || '题目图片', dataUrl: img.dataUrl, width: img.width || 0, height: img.height || 0, ...(img.ctxDataUrl ? { ctxDataUrl: img.ctxDataUrl } : {}) })) } : {}),
+        });
+      }
+    }
+    while (seed.length && seed[seed.length - 1].role !== 'user') seed.pop();
+    if (!seed.length || seed[seed.length - 1].role !== 'user') { showToast('没有找到可继续的问题，请重新提问。'); return; }
+    const conv = {
+      id: uid('conv'), title: ('继续 · ' + (source.title || '新对话')).slice(0, 80), mode: source.mode === 'chat' ? 'chat' : 'solve', pinned: false,
+      createdAt: Date.now(), updatedAt: Date.now(), messages: seed,
+    };
+    D.conversations.unshift(conv);
+    D.activeId = conv.id;
+    D.settings.mode = conv.mode;
+    state.page = 'chat';
+    state.autoScroll = true;
+    state.symbolsOpen = false;
+    activeStream = null;
+    state.threadLimits.set(conv.id, 8);
+    closeSidebar();
+    persistSoon();
+    renderTopbar(); renderSidebar(); renderChatPage();
+    clientDiag('continue-new', { phase: 'start', messageCount: source.messages.length, imageCount: seed.reduce((n, m) => n + (m.images ? m.images.length : 0), 0) });
     renderAssistantStart(conv);
   }
   async function copyText(text) {
@@ -1684,7 +1904,7 @@
     const note = D.notes.find((n) => n.id === id);
     if (!note) return;
     closeModal();
-    const rawQ = String(note.question || '').trim().slice(0, 6000);
+    const rawQ = String(note.question || '').trim();
     let text = rawQ
       ? '请根据下面这道题，给我出一道同类型的变式题（先不要给答案），等我做完再帮我批改：\n\n' + rawQ
       : '请根据图片里的题目，给我出一道同类型的变式题（先不要给答案），等我做完再帮我批改。';
@@ -1984,7 +2204,10 @@
   function exportAllData() {
     const payload = JSON.stringify(D, null, 2);
     const stamp = dayKey(Date.now()).replace(/-/g, '') + '-' + pad2(new Date().getHours()) + pad2(new Date().getMinutes());
-    if (downloadFile('zhiwei-backup-' + stamp + '.json', payload, 'application/json;charset=utf-8')) showToast('完整备份已导出');
+    if (downloadFile('zhiwei-backup-' + stamp + '.json', payload, 'application/json;charset=utf-8')) {
+      const bytes = new Blob([payload]).size;
+      showToast(bytes > 256 * 1024 * 1024 ? '备份已导出，但超过 256MB 的备份可能无法在浏览器中一次导入' : '完整备份已导出');
+    }
   }
   function importAllDataFromText(text) {
     let parsed;
@@ -1999,8 +2222,16 @@
       confirmLabel: '覆盖并恢复',
       onConfirm: async () => {
         cancelAllJobs();
+        const previous = D;
         D = imported;
-        await persistNow();
+        const saved = await persistNow();
+        if (!saved) {
+          D = previous;
+          ensureActiveConversation();
+          renderAll();
+          showToast('恢复保存失败，原对话、收藏和设置均保持不变。', 'error');
+          return;
+        }
         closeModal();
         state.page = 'chat'; state.historyQuery = ''; state.notesQuery = ''; state.notesFilter = 'all';
         const hi = $('#historySearch'); if (hi) hi.value = '';
@@ -2013,26 +2244,42 @@
       },
     });
   }
-  function clearAllConversations() {
+  async function clearAllConversations() {
     cancelAllJobs();
+    const previousRaw = JSON.stringify(D);
     D.conversations = [];
     D.activeId = null;
     state.page = 'chat';
     state.symbolsOpen = false;
     drafts.clear();
     ensureActiveConversation();
-    persistSoon();
+    const saved = await persistNow();
+    if (!saved) {
+      D = JSON.parse(previousRaw);
+      ensureActiveConversation();
+      renderAll();
+      showToast('清空保存失败，原对话仍在。', 'error');
+      return;
+    }
     renderAll();
     showToast('对话已清空，错题本保留');
   }
-  function resetAllData() {
+  async function resetAllData() {
     cancelAllJobs();
+    const previous = D;
     D = Store.makeDefaultState();
     state.page = 'chat'; state.historyQuery = ''; state.notesFilter = 'all'; state.notesQuery = ''; state.symbolsOpen = false;
     const hi = $('#historySearch'); if (hi) hi.value = '';
     drafts.clear();
     ensureActiveConversation();
-    persistNow();
+    const saved = await persistNow();
+    if (!saved) {
+      D = previous;
+      ensureActiveConversation();
+      renderAll();
+      showToast('重置保存失败，原数据保持不变。', 'error');
+      return;
+    }
     applyTheme(D.settings.theme, { persist: false });
     applyReading(D.settings.reading);
     renderAll();
@@ -2170,6 +2417,7 @@
         break;
       }
       case 'regenerate': regenerate(btn.dataset.msgId); break;
+      case 'continue-new': continueInNewConversation(btn.dataset.convId); break;
       case 'load-earlier': {
         const conv = getActiveConv();
         if (conv && conv.id === btn.dataset.convId) {
@@ -2303,7 +2551,7 @@
       const file = importInput.files && importInput.files[0];
       importInput.value = '';
       if (!file) return;
-      if (file.size > 40 * 1024 * 1024) { showToast('备份文件超过 40MB，无法导入。', 'error'); return; }
+      if (file.size > 256 * 1024 * 1024) { showToast('备份文件超过 256MB，无法导入。', 'error'); return; }
       try { const text = await file.text(); importAllDataFromText(text); }
       catch (e) { showToast('读取备份文件失败。', 'error'); }
     });
@@ -2344,12 +2592,19 @@
         addImageFiles(files);
       }
     });
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) { persistNow(); return; }
-      // 回到页面：立刻拉一次后台任务快照，并尝试接续尚未恢复的任务
+    const wakeBackgroundJobs = () => {
+      // 回到页面/重新联网：立刻拉一次后台任务快照，并尝试接续尚未恢复的任务
       for (const s of runningJobs.values()) { try { if (s.jobPollNow) s.jobPollNow(); } catch (e) { /* ignore */ } }
       if (state.backend) resumePendingJobs().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { persistNow(); return; }
+      wakeBackgroundJobs();
     });
+    window.addEventListener('online', wakeBackgroundJobs);
+    window.addEventListener('pageshow', wakeBackgroundJobs);
+    window.addEventListener('error', (e) => clientDiag('window-error', { message: (e && e.message) || '', stack: (e && e.error && e.error.stack) || '' }));
+    window.addEventListener('unhandledrejection', (e) => clientDiag('unhandled-rejection', { message: (e && e.reason && e.reason.message) || String((e && e.reason) || ''), stack: (e && e.reason && e.reason.stack) || '' }));
     window.addEventListener('pagehide', () => { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; Store.saveNow(D).catch(() => {}); } });
   }
 
@@ -2363,6 +2618,7 @@
     };
     let uiReady = false;
     let recovered = 0;
+    let restoredPending = false;
     try {
       try {
         const savedTheme = localStorage.getItem('zhiwei.theme');
@@ -2370,6 +2626,7 @@
       } catch (e) { /* ignore */ }
       try { D = await Store.load(); }
       catch (e) { D = Store.makeDefaultState(); showToast('读取本地数据失败，本次会以空白状态启动。', 'error'); }
+      restoredPending = restorePendingJobRefs(D);
       // 修复旧版卡住后留下的空回答占位：页面被关闭/连接中断后，不该永远停在「加载中」
       for (const c of (D.conversations || [])) {
         for (const m of (c.messages || [])) {
@@ -2427,13 +2684,17 @@
       hideBoot();
     }
     // 恢复结果的写盘放到界面显示之后的后台空闲时段，绝不阻塞进入界面
-    if (recovered > 0) {
+    if (recovered > 0 || restoredPending) {
       const persistRecovery = () => { try { Store.saveNow(D).catch(() => {}); } catch (e) { /* ignore */ } };
       if (typeof requestIdleCallback === 'function') requestIdleCallback(persistRecovery, { timeout: 2500 });
       else setTimeout(persistRecovery, 500);
     }
     if ('serviceWorker' in navigator) {
-      const registerSW = () => { navigator.serviceWorker.register('./sw.js').catch(() => { /* offline shell optional */ }); };
+      const registerSW = () => {
+        navigator.serviceWorker.register('./sw.js?v=20261222b', { updateViaCache: 'none' })
+          .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
+          .catch(() => { /* offline shell optional */ });
+      };
       if (document.readyState === 'complete') registerSW();
       else window.addEventListener('load', registerSW, { once: true });
     }

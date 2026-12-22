@@ -256,6 +256,7 @@
     let model = c.model;
     let usage = null;
     let finishReason = null;
+    let sawTerminal = false;
     let gotContent = false;
     const emitR = (t) => { if (t) onEvent({ type: 'reasoning', text: t }); };
     const emitC = (t) => { if (t) { gotContent = true; onEvent({ type: 'content', text: t }); } };
@@ -271,7 +272,7 @@
       if (j.usage && typeof j.usage === 'object') usage = j.usage;
       const choice = Array.isArray(j.choices) ? j.choices[0] : null;
       if (!choice) return;
-      if (choice.finish_reason) finishReason = choice.finish_reason;
+      if (choice.finish_reason) { finishReason = choice.finish_reason; sawTerminal = true; }
       if (choice.delta && typeof choice.delta === 'object') {
         emitR(extractReasoning(choice.delta));
         emitC(extractText(choice.delta.content));
@@ -289,6 +290,7 @@
         const j = await res.json();
         if (j && j.model) model = String(j.model);
         processChunk(j);
+        sawTerminal = true;
       } else {
         if (!res.body) throw makeErr('bad_response', '模型没有返回内容，请重试。');
         const reader = res.body.getReader();
@@ -300,7 +302,7 @@
           if (!line.startsWith('data:')) return false;
           const payload = line.slice(5).trim();
           if (!payload) return false;
-          if (payload === '[DONE]') return true;
+          if (payload === '[DONE]') { sawTerminal = true; return true; }
           let j;
           try { j = JSON.parse(payload); } catch { return false; }
           processChunk(j);
@@ -333,7 +335,8 @@
     if (signal && signal.aborted) { const ab = new Error('aborted'); ab.name = 'AbortError'; throw ab; }
     if (finishReason === 'content_filter') throw makeErr('content_filter', '回答被上游安全策略截断了，请换个问法再试。');
     if (!gotContent) throw makeErr('empty', '模型没有返回正文，请重试。');
-    onEvent({ type: 'done', model, usage, finishReason, latencyMs: Date.now() - started });
+    const finalFinishReason = finishReason || (gotContent && !sawTerminal ? 'incomplete' : null);
+    onEvent({ type: 'done', model, usage, finishReason: finalFinishReason, incomplete: finalFinishReason === 'incomplete', latencyMs: Date.now() - started });
   }
 
   window.ZWClientAI = {
