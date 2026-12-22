@@ -565,7 +565,7 @@
     const reasoningHtml = renderReasoningBox(m.reasoning || '', streaming, hasContent);
     let foot = '';
     if (streaming) {
-      foot = '<div class="assistant-foot streaming-foot"><span class="stream-status"><i></i>' + (conv.mode === 'solve' ? '正在理清思路，推导中' : '正在组织回答') + '</span></div>';
+      foot = '<div class="assistant-foot streaming-foot"><span class="stream-status"><i></i>' + esc(m.statusText || (conv.mode === 'solve' ? '正在理清思路，推导中' : '正在组织回答')) + '</span></div>';
     } else if (hasContent) {
       const metaParts = [prettyModel(m.model || (state.backend && state.backend.config.model) || 'gpt-6.3-astra')];
       if (m.latencyMs) metaParts.push(formatLatency(m.latencyMs));
@@ -936,6 +936,8 @@
         rslot.innerHTML = '';
       }
     }
+    const statusEl = $('.stream-status', node);
+    if (statusEl) statusEl.innerHTML = '<i></i>' + esc(a.statusText || (stream.conv.mode === 'solve' ? '正在理清思路，推导中' : '正在组织回答'));
     const scroll = $('#chatScroll');
     if (scroll && state.autoScroll) scroll.scrollTop = scroll.scrollHeight;
   }
@@ -946,12 +948,20 @@
       if (ev.model) a.model = String(ev.model);
       return;
     }
+    if (ev.type === 'status' && typeof ev.text === 'string') {
+      a.statusText = ev.text;
+      scheduleStreamPaint(stream);
+      return;
+    }
+    if (ev.type === 'heartbeat') return; // 仅用于保持连接与客户端看门狗复位
     if (ev.type === 'reasoning' && typeof ev.text === 'string') {
+      a.statusText = '';
       a.reasoning = (a.reasoning || '') + ev.text;
       scheduleStreamPaint(stream);
       return;
     }
     if (ev.type === 'content' && typeof ev.text === 'string') {
+      a.statusText = '';
       a.content += ev.text;
       scheduleStreamPaint(stream);
       return;
@@ -965,6 +975,15 @@
   }
   async function runStream(stream, payload) {
     const { conv, assistant, controller } = stream;
+    let watchdog = null;
+    const armWatchdog = () => {
+      if (watchdog) clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        stream.abortKind = 'watchdog';
+        try { controller.abort(); } catch (e) { /* ignore */ }
+      }, 150000);
+    };
+    armWatchdog();
     try {
       if (isClientMode()) {
         const clientCfg = window.ZWClientAI.loadConfig();
@@ -973,7 +992,7 @@
           mode: conv.mode,
           messages: payload,
           signal: controller.signal,
-          onEvent: (ev) => handleStreamEvent(ev, stream),
+          onEvent: (ev) => { armWatchdog(); handleStreamEvent(ev, stream); },
         });
       } else {
         const res = await fetch(apiUrl('chat'), {
@@ -1005,6 +1024,7 @@
         try {
           while (!fatal) {
             const { value, done } = await reader.read();
+            armWatchdog();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             let nl;
@@ -1035,7 +1055,12 @@
       }
       if (!assistant.content) throw new Error('模型没有返回正文，请重试。');
     } catch (err) {
-      if (controller.signal.aborted || (err && err.name === 'AbortError')) {
+      assistant.statusText = '';
+      if (stream.abortKind === 'watchdog') {
+        assistant.error = '长时间没有收到任何响应，连接可能已断开，已自动停止。请点击「重试」。';
+        assistant.errorCode = 'timeout';
+        state.upstreamStatus = { ok: false, message: assistant.error, code: 'timeout', at: Date.now() };
+      } else if (controller.signal.aborted || (err && err.name === 'AbortError')) {
         if (assistant.content || assistant.reasoning) {
           assistant.stopped = true;
         } else {
@@ -1050,6 +1075,7 @@
         }
       }
     } finally {
+      if (watchdog) { clearTimeout(watchdog); watchdog = null; }
       if (stream.rafId) { try { cancelAnimationFrame(stream.rafId); } catch (e) { /* ignore */ } stream.rafId = 0; stream.paintScheduled = false; }
       if (activeStream === stream) activeStream = null;
       if (D.conversations.includes(conv)) {
@@ -1063,6 +1089,7 @@
   }
   function stopStream() {
     if (activeStream) {
+      activeStream.abortKind = 'user';
       activeStream.controller.abort();
       const btn = $('#sendBtn');
       if (btn) btn.disabled = true;
@@ -1920,6 +1947,27 @@
     } catch (e) { /* ignore */ }
     try { D = await Store.load(); }
     catch (e) { D = Store.makeDefaultState(); showToast('读取本地数据失败，本次会以空白状态启动。', 'error'); }
+    // 修复旧版卡住后留下的空回答占位：页面被关闭/连接中断后，不该永远停在「加载中」
+    let recovered = 0;
+    for (const c of (D.conversations || [])) {
+      for (const m of (c.messages || [])) {
+        if (m && m.role === 'assistant' && !m.error && !m.stopped && !m.content && !m.reasoning) {
+          m.error = '上次回答没有完成（连接中断或页面被关闭），请点击「重试」再发一次。';
+          m.errorCode = 'interrupted';
+          recovered++;
+        }
+      }
+      const msgs = c.messages || [];
+      const lastMsg = msgs[msgs.length - 1];
+      if (lastMsg && lastMsg.role === 'user') {
+        msgs.push({
+          id: uid('msg'), role: 'assistant', content: '', createdAt: lastMsg.createdAt + 1,
+          model: 'gpt-6.3-astra', error: '上次回答没有完成（连接中断或页面被关闭），请点击「重试」再发一次。', errorCode: 'interrupted',
+        });
+        recovered++;
+      }
+    }
+    if (recovered > 0) { try { await Store.saveNow(D); } catch (e) { /* ignore */ } }
     applyTheme(D.settings.theme, { persist: false });
     applyReading(D.settings.reading);
     $$('[data-icon]').forEach((el) => { el.innerHTML = I(el.dataset.icon); });

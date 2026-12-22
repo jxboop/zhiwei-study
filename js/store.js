@@ -75,7 +75,8 @@
       if (raw.finishReason) msg.finishReason = String(raw.finishReason);
       if (raw.stopped) msg.stopped = true;
     }
-    if (!msg.content.trim() && !(msg.images && msg.images.length) && !msg.error) return null;
+    // 保留没有内容的 assistant 占位（旧版卡住/流式中途关闭会留下它），由界面恢复流程转成可重试错误
+    if (!msg.content.trim() && !(msg.images && msg.images.length) && !msg.error && msg.role !== 'assistant') return null;
     return msg;
   }
 
