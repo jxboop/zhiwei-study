@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.1.1';
+  const APP_VERSION = '1.2.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -28,6 +28,8 @@
     modal: null,
     lightbox: null,
     imageCtxCache: new Map(),
+    uploadedIds: new Set(),
+    uploadIdCache: new Map(),
     threadLimits: new Map(),
     preserveScroll: null,
   };
@@ -1155,7 +1157,7 @@
       return;
     }
     const controller = new AbortController();
-    const stream = { convId: conv.id, msgId: assistant.id, controller, conv, assistant, paintScheduled: false, done: null, cancelRequested: false };
+    const stream = { convId: conv.id, msgId: assistant.id, controller, conv, assistant, paintScheduled: false, done: null, cancelRequested: false, requestId: 'req_' + uid('r') };
     activeStream = stream;
     // 发送的同步阶段就登记会话级任务：图片整理、提交后台任务期间切换会话/停止/清空也能找到它
     jobByConv.set(conv.id, stream);
@@ -1466,6 +1468,166 @@
     }
     if (changed) persistSoon(20);
   }
+
+  /* ---------------- 分块上传（电脑端 Jobs 模式）：每个请求 ≤32KiB，避免手机大 POST 被 Tailscale/网络掐断 ---------------- */
+  const UPLOAD_CHUNK_SIZE = 32768;
+  function dataUrlToBytes(dataUrl) {
+    const m = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || ''));
+    if (!m) throw new Error('图片数据格式不正确，请重新添加图片。');
+    const mime = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+    const bin = atob(m[2].replace(/\s+/g, ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return { bytes, mime };
+  }
+  async function sha256Hex(bytes) {
+    if (!(window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function')) throw new Error('当前浏览器环境不支持安全哈希，请在 HTTPS 或本机地址打开。');
+    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  async function timedFetch(url, opts, timeoutMs, stream) {
+    const ctl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { ctl.abort(); } catch (e) { /* ignore */ } }, timeoutMs);
+    const onAbort = () => { try { ctl.abort(); } catch (e) { /* ignore */ } };
+    if (stream && stream.controller) {
+      if (stream.controller.signal.aborted) ctl.abort();
+      else stream.controller.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      return await fetch(url, { ...opts, signal: ctl.signal });
+    } catch (err) {
+      if (stream && (stream.cancelRequested || stream.abortKind === 'user' || (stream.controller && stream.controller.signal.aborted))) {
+        const e = new Error('已停止生成。'); e.name = 'AbortError'; e.code = 'aborted'; throw e;
+      }
+      if (timedOut) { const e = new Error('请求超时'); e.code = 'timeout'; throw e; }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (stream && stream.controller) stream.controller.signal.removeEventListener('abort', onAbort);
+    }
+  }
+  async function uploadChunkWithRetry(id, bytes, index, chunkTotal, mime, stream) {
+    const start = index * UPLOAD_CHUNK_SIZE;
+    const end = Math.min(bytes.length, start + UPLOAD_CHUNK_SIZE);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      throwIfCancelled(stream);
+      try {
+        const res = await timedFetch(apiUrl('uploads/chunk'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream', 'X-Upload-Id': id, 'X-Chunk-Index': String(index),
+            'X-Chunk-Total': String(chunkTotal), 'X-Chunk-Size': String(UPLOAD_CHUNK_SIZE),
+            'X-Total-Bytes': String(bytes.length), 'X-Upload-Mime': mime,
+          },
+          body: bytes.subarray(start, end),
+        }, 20000, stream);
+        if (res.ok) { await res.json().catch(() => ({})); return; }
+        let data = null; try { data = await res.json(); } catch (e) { /* ignore */ }
+        const message = (data && data.error && data.error.message) || ('分块上传失败（HTTP ' + res.status + '）');
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          const err = new Error(message); err.code = (data && data.error && data.error.code) || 'upload_rejected'; err.fatal = true; throw err;
+        }
+        lastErr = new Error(message);
+      } catch (err) {
+        if (err && err.fatal) throw err;
+        if (stream.cancelRequested || stream.abortKind === 'user' || stream.controller.signal.aborted) throwIfCancelled(stream);
+        lastErr = err;
+      }
+      if (attempt < 3) await sleep(1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400));
+      throwIfCancelled(stream);
+    }
+    const err = new Error('图片分块上传失败，网络可能不稳定。已上传的分块会保留，点「重试」只补缺失部分。');
+    err.code = 'upload_failed';
+    err.detail = (lastErr && lastErr.message) || '';
+    throw err;
+  }
+  async function ensureUploads(items, stream, describe) {
+    if (!items.length) return [];
+    const unique = new Map();
+    for (const item of items) {
+      throwIfCancelled(stream);
+      const id = await sha256Hex(item.bytes);
+      item.id = id;
+      if (!unique.has(id)) unique.set(id, item);
+    }
+    const ids = [...unique.keys()];
+    const postStatus = async (wanted) => {
+      const res = await timedFetch(apiUrl('uploads/status'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: wanted }) }, 15000, stream);
+      if (!res.ok) throw new Error('查询上传状态失败（HTTP ' + res.status + '）');
+      const data = await res.json();
+      if (!data || !data.ok) throw new Error('查询上传状态失败');
+      return data.uploads || {};
+    };
+    const unknown = ids.filter((id) => !state.uploadedIds.has(id));
+    const statusInfo = {};
+    if (unknown.length) {
+      let uploads = null; let lastErr = null;
+      for (let attempt = 0; attempt < 3 && !uploads; attempt++) {
+        throwIfCancelled(stream);
+        try { uploads = await postStatus(unknown); } catch (e) {
+          if (e && (e.name === 'AbortError' || stream.cancelRequested)) throwIfCancelled(stream);
+          lastErr = e; if (attempt < 2) await sleep(700 * (attempt + 1));
+        }
+      }
+      if (!uploads) { const err = new Error('无法连接电脑端检查已上传内容，请稍后重试。'); err.code = 'upload_status_failed'; err.detail = (lastErr && lastErr.message) || ''; throw err; }
+      for (const id of unknown) {
+        const info = uploads[id] || { complete: false, received: [] };
+        if (info.complete) state.uploadedIds.add(id); else statusInfo[id] = info;
+      }
+    }
+    const pending = ids.filter((id) => !state.uploadedIds.has(id)).map((id) => [id, unique.get(id), statusInfo[id] || { received: [] }]);
+    let totalChunks = 0; let doneChunks = 0; let completedBlobs = 0;
+    for (const [, item, info] of pending) totalChunks += Math.max(0, Math.ceil(item.bytes.length / UPLOAD_CHUNK_SIZE) - ((info.received && info.received.length) || 0));
+    let lastReport = 0;
+    const report = (force) => {
+      const now = Date.now();
+      if (!force && now - lastReport < 140) return;
+      lastReport = now;
+      stream.assistant.statusText = describe(completedBlobs, pending.length, doneChunks, totalChunks);
+      scheduleStreamPaint(stream);
+    };
+    if (pending.length) report(true);
+    for (let bi = 0; bi < pending.length; bi++) {
+      const [id, item, info] = pending[bi];
+      const bytes = item.bytes;
+      const chunkTotal = Math.ceil(bytes.length / UPLOAD_CHUNK_SIZE);
+      const have = new Set(Array.isArray(info.received) ? info.received : []);
+      const queue = [];
+      for (let i = 0; i < chunkTotal; i++) if (!have.has(i)) queue.push(i);
+      let next = 0;
+      const worker = async () => {
+        for (;;) {
+          throwIfCancelled(stream);
+          const ci = queue[next++];
+          if (ci === undefined) return;
+          await uploadChunkWithRetry(id, bytes, ci, chunkTotal, item.mime, stream);
+          doneChunks++;
+          report(false);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(2, Math.max(1, queue.length)) }, () => worker()));
+      if (!queue.length) {
+        // 所有分块其实都已在电脑端，但上次拼装响应可能丢失：重发最后一块触发幂等拼装/校验
+        try { await uploadChunkWithRetry(id, bytes, chunkTotal - 1, chunkTotal, item.mime, stream); } catch (e) { if (e && e.fatal) throw e; }
+      }
+      // 以服务端 complete=true 为准；并发最后一块可能由另一个请求完成拼装，所以重新确认一次
+      let complete = false;
+      for (let attempt = 0; attempt < 4 && !complete; attempt++) {
+        throwIfCancelled(stream);
+        try { const st = await postStatus([id]); complete = Boolean(st[id] && st[id].complete); } catch (e) { if (e && e.name === 'AbortError') throwIfCancelled(stream); }
+        if (!complete) await sleep(500 + attempt * 400);
+      }
+      if (!complete) { const err = new Error('上传内容还未完整到达电脑端，请点重试（已传分块会自动复用）。'); err.code = 'upload_incomplete'; throw err; }
+      state.uploadedIds.add(id);
+      completedBlobs++;
+      report(true);
+    }
+    return items.map((it) => it.id);
+  }
+
   async function runStream(stream, payload) {
     const { conv, assistant, controller } = stream;
     const runStarted = Date.now();
@@ -1484,38 +1646,104 @@
       payload = await optimizeHistoryPayload(payload, stream);
       throwIfCancelled(stream);
       stream.phase = 'encoding';
-      const wireMessages = toWireMessages(payload);
-      const wireBody = JSON.stringify({ mode: conv.mode, messages: wireMessages });
-      const wireBytes = new Blob([wireBody]).size;
-      clientDiag('phase', { phase: 'submitting', bytes: wireBytes, messageCount: wireMessages.length, elapsedMs: Date.now() - runStarted });
-      armWatchdog();
-      assistant.statusText = '正在发送上下文（约 ' + (wireBytes / 1048576).toFixed(1) + ' MB）…';
-      scheduleStreamPaint(stream);
-      throwIfCancelled(stream);
       const useJobs = !isClientMode() && Boolean(state.backend && state.backend.capabilities && state.backend.capabilities.jobs);
+      let wireMessages = null, wireBody = null, wireBytes = 0;
+      if (!useJobs) {
+        wireMessages = toWireMessages(payload);
+        wireBody = JSON.stringify({ mode: conv.mode, messages: wireMessages });
+        wireBytes = new Blob([wireBody]).size;
+        clientDiag('phase', { phase: 'submitting', bytes: wireBytes, messageCount: wireMessages.length, elapsedMs: Date.now() - runStarted });
+        armWatchdog();
+        assistant.statusText = '正在发送上下文（约 ' + (wireBytes / 1048576).toFixed(1) + ' MB）…';
+        scheduleStreamPaint(stream);
+        throwIfCancelled(stream);
+      }
       if (useJobs) {
         if (watchdog) { clearTimeout(watchdog); watchdog = null; }
         throwIfCancelled(stream);
-        stream.phase = 'submitting';
-        assistant.statusText = '正在把问题交给电脑端后台思考…';
-        scheduleStreamPaint(stream);
-        let res;
-        try {
-          res = await fetch(apiUrl('jobs/chat'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: wireBody,
-          });
-        } catch (e) {
-          if (stream.cancelRequested || stream.abortKind === 'user' || controller.signal.aborted) { const ae = new Error('已停止生成。'); ae.name = 'AbortError'; ae.code = 'aborted'; throw ae; }
-          throw e;
+        stream.phase = 'uploading';
+        // 1) 先以 32KiB 原始二进制分块上传所有「较早图片已降采样后的」最终图片；服务器按 SHA-256 去重并返回 uploadId
+        const dataUrlToId = new Map();
+        const uploadItems = [];
+        const seenDataUrls = new Set();
+        let imageCount = 0;
+        for (const m of payload) {
+          if (m.role !== 'user' || !m.images || !m.images.length) continue;
+          for (const img of m.images) {
+            imageCount++;
+            const d = img.dataUrl;
+            if (!d || seenDataUrls.has(d)) continue;
+            seenDataUrls.add(d);
+            const cachedId = state.uploadIdCache.get(d);
+            if (cachedId) { dataUrlToId.set(d, cachedId); continue; }
+            const parsed = dataUrlToBytes(d);
+            uploadItems.push({ dataUrl: d, bytes: parsed.bytes, mime: parsed.mime });
+          }
         }
-        let data = null;
-        try { data = await res.json(); } catch (e) { /* ignore */ }
-        if (!res.ok || !data || !data.ok) {
-          if (stream.cancelRequested || stream.abortKind === 'user' || controller.signal.aborted) { const ae = new Error('已停止生成。'); ae.name = 'AbortError'; ae.code = 'aborted'; throw ae; }
-          const err = new Error((data && data.error && data.error.message) || ('请求失败（HTTP ' + res.status + '）'));
-          err.code = (data && data.error && data.error.code) || 'http_error';
+        clientDiag('phase', { phase: 'uploading', imageCount, messageCount: payload.length, elapsedMs: Date.now() - runStarted });
+        if (uploadItems.length) {
+          assistant.statusText = '正在分块上传图片…'; scheduleStreamPaint(stream);
+          const uploaded = await ensureUploads(uploadItems, stream, (done, total, dc, tc) => '正在分块上传图片（' + done + '/' + total + '，分块 ' + Math.min(dc, tc) + '/' + tc + '）…');
+          uploadItems.forEach((it, i) => { const id = uploaded[i] || it.id; dataUrlToId.set(it.dataUrl, id); state.uploadIdCache.set(it.dataUrl, id); });
+        }
+        const refMessages = [];
+        for (const m of payload) {
+          const item = { role: m.role, content: m.content || '' };
+          if (m.role === 'user' && m.images && m.images.length) {
+            item.images = m.images.map((img) => {
+              const uploadId = dataUrlToId.get(img.dataUrl);
+              if (!uploadId) throw new Error('图片上传引用缺失，请重试。');
+              return { uploadId };
+            });
+          }
+          refMessages.push(item);
+        }
+        // 2) 纯文字 + uploadId 引用的请求如果仍超过 64KiB（例如 108k 字长对话），把整份请求 JSON 也分块上传
+        const requestPayload = { mode: conv.mode, messages: refMessages };
+        const reqJson = JSON.stringify(requestPayload);
+        const reqBytes = new TextEncoder().encode(reqJson);
+        const jobBody = { clientRequestId: stream.requestId || ('req_' + uid('r')) };
+        let wireTransport = 'inline';
+        if (reqBytes.length > 65536) {
+          stream.phase = 'uploading';
+          assistant.statusText = '正在分块上传长对话文字（约 ' + (reqBytes.length / 1048576).toFixed(1) + ' MB）…'; scheduleStreamPaint(stream);
+          const pids = await ensureUploads([{ bytes: reqBytes, mime: 'application/json' }], stream, (done, total, dc, tc) => '正在分块上传长对话文字（分块 ' + Math.min(dc, tc) + '/' + tc + '）…');
+          jobBody.payloadId = pids[0];
+          wireTransport = 'payloadId';
+        } else {
+          jobBody.mode = conv.mode;
+          jobBody.messages = refMessages;
+        }
+        const bodyStr = JSON.stringify(jobBody);
+        const bodyBytes = new TextEncoder().encode(bodyStr).length;
+        stream.phase = 'submitting';
+        assistant.statusText = '分块上传完成，正在提交后台任务…'; scheduleStreamPaint(stream);
+        clientDiag('phase', { phase: 'submitting', bytes: bodyBytes, messageCount: refMessages.length, imageCount, transport: wireTransport, elapsedMs: Date.now() - runStarted });
+        // 3) 提交只有几十~几百字节的引用：网络抖动自动重试；同一个 clientRequestId 由服务端幂等返回同一个 jobId
+        let res = null, data = null, lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          throwIfCancelled(stream);
+          try {
+            res = await timedFetch(apiUrl('jobs/chat'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bodyStr }, 20000, stream);
+            data = await res.json().catch(() => null);
+            if (res.ok && data && data.ok) break;
+            const code = (data && data.error && data.error.code) || 'http_error';
+            const err = new Error((data && data.error && data.error.message) || ('请求失败（HTTP ' + res.status + '）'));
+            err.code = code;
+            if (code === 'upload_missing' || code === 'upload_type') { state.uploadedIds.clear(); state.uploadIdCache.clear(); throw err; }
+            if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) throw err;
+            lastErr = err; res = null; data = null;
+          } catch (err) {
+            if (err && err.name === 'AbortError') throw err;
+            if (stream.cancelRequested || stream.abortKind === 'user' || controller.signal.aborted) throwIfCancelled(stream);
+            if (err && ['upload_missing', 'upload_type', 'bad_request', 'invalid_request', 'too_large'].includes(err.code)) throw err;
+            lastErr = err; res = null; data = null;
+          }
+          if (attempt < 2) await sleep(800 * (attempt + 1) + Math.floor(Math.random() * 300));
+        }
+        if (!res || !res.ok || !data || !data.ok) {
+          const err = lastErr || new Error('提交后台任务失败，请点重试（已上传的分块会自动复用）。');
+          if (!err.code) err.code = 'submit_failed';
           throw err;
         }
         const job = data.job;
@@ -1534,7 +1762,7 @@
         // jobId 已同步写入轻量 localStorage 索引；整库保存放到后台异步做，绝不阻塞轮询/停止/刷新接续
         persistSoon(30);
         stream.phase = 'polling';
-        clientDiag('job-created', { phase: 'polling', jobId: job.id, bytes: wireBytes, elapsedMs: Date.now() - runStarted });
+        clientDiag('job-created', { phase: 'polling', jobId: job.id, bytes: bodyBytes, transport: wireTransport, elapsedMs: Date.now() - runStarted });
         renderSidebar();
         const finalJob = await waitForJob(stream);
         delete assistant.jobId;
@@ -2691,7 +2919,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222b', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222c', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
