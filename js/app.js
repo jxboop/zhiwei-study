@@ -27,6 +27,7 @@
     settingsBusy: false,
     modal: null,
     lightbox: null,
+    imageCtxCache: new Map(),
   };
 
   let activeStream = null;
@@ -756,7 +757,27 @@
         else { cw = Math.max(320, Math.round(cw * 0.8)); ch = Math.max(320, Math.round(ch * 0.8)); quality = 0.75; }
       }
       if (!dataUrl || dataUrl.length > 3800000) throw new Error('图片压缩后仍然太大，请裁剪后再试。');
-      return { id: uid('img'), name, dataUrl, width: cw, height: ch };
+      // 额外的轻量上下文副本：原图仍完整保存在 dataUrl；较长的多图对话里，较早的图片会用这份小图随请求发送
+      let ctxDataUrl = '';
+      try {
+        const cScale = Math.min(1, 960 / Math.max(w0, h0));
+        let ccw = Math.max(1, Math.round(w0 * cScale));
+        let cch = Math.max(1, Math.round(h0 * cScale));
+        let cq = 0.7;
+        const cCanvas = document.createElement('canvas');
+        const cCtx = cCanvas.getContext('2d');
+        if (cCtx) {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            cCanvas.width = ccw; cCanvas.height = cch;
+            cCtx.fillStyle = '#ffffff'; cCtx.fillRect(0, 0, ccw, cch);
+            cCtx.drawImage(img, 0, 0, ccw, cch);
+            ctxDataUrl = cCanvas.toDataURL('image/jpeg', cq);
+            if (ctxDataUrl.length <= 360000) break;
+            ccw = Math.max(256, Math.round(ccw * 0.82)); cch = Math.max(256, Math.round(cch * 0.82)); cq = 0.62;
+          }
+        }
+      } catch (e) { ctxDataUrl = ''; }
+      return { id: uid('img'), name, dataUrl, width: cw, height: ch, ...(ctxDataUrl && ctxDataUrl.length < dataUrl.length ? { ctxDataUrl } : {}) };
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -823,13 +844,111 @@
     for (const m of src) {
       const item = { role: m.role, content: m.content || '' };
       if (m.role === 'user' && m.images && m.images.length) {
-        item.images = m.images.map((img) => ({ dataUrl: img.dataUrl }));
+        item.images = m.images.map((img) => ({
+          id: img.id || '',
+          dataUrl: img.dataUrl,
+          ctxDataUrl: img.ctxDataUrl || (img.id && state.imageCtxCache ? state.imageCtxCache.get(img.id) : '') || undefined,
+        }));
       }
       if (!item.content.trim() && !(item.images && item.images.length)) continue;
       out.push(item);
     }
     while (out.length > 1 && out[0].role !== 'user') out.shift();
     return out;
+  }
+  function payloadCharSize(payload) {
+    let n = 0;
+    for (const m of payload) {
+      n += (m.content || '').length;
+      if (m.images) for (const img of m.images) n += (img.dataUrl || '').length;
+    }
+    return n;
+  }
+  async function downscaleDataUrl(dataUrl, maxDim, quality) {
+    try {
+      const img = await loadImageElement(dataUrl);
+      const w0 = img.naturalWidth || img.width, h0 = img.naturalHeight || img.height;
+      if (!w0 || !h0) return '';
+      const scale = Math.min(1, maxDim / Math.max(w0, h0));
+      const cw = Math.max(1, Math.round(w0 * scale)), ch = Math.max(1, Math.round(h0 * scale));
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      canvas.width = cw; canvas.height = ch;
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, cw, ch);
+      ctx.drawImage(img, 0, 0, cw, ch);
+      const out = canvas.toDataURL('image/jpeg', quality);
+      return out && out.length < dataUrl.length ? out : '';
+    } catch (e) { return ''; }
+  }
+  // 长对话默认携带全部文字与图片；只有多图导致请求过大时，才把「较早」的图片换成轻量上下文副本，
+  // 最近两条带图消息始终保持原清晰度；全部文字和图片条目都保留，只有在超过 28MB 传输上限时才省略最老的图片并注明。
+  async function optimizeHistoryPayload(payload, stream) {
+    let total = payloadCharSize(payload);
+    if (total <= 5_000_000) return payload;
+    const imageMsgs = [];
+    payload.forEach((m, idx) => { if (m.images && m.images.length) imageMsgs.push({ m, idx }); });
+    if (imageMsgs.length <= 2) return payload;
+    const keepFull = new Set(imageMsgs.slice(-2).map((x) => x.idx));
+    const older = imageMsgs.filter((x) => !keepFull.has(x.idx));
+    const setStatus = (text) => {
+      if (!stream) return;
+      stream.assistant.statusText = text;
+      scheduleStreamPaint(stream);
+    };
+    setStatus('正在整理长对话的较早图片…');
+    let touched = 0;
+    // 第一轮：优先使用上传时生成的轻量副本（960px / JPEG 0.7）；旧历史里的图片按需生成并缓存
+    for (const { m } of older) {
+      for (const img of m.images) {
+        if (!img.ctxDataUrl) {
+          const cached = img.id && state.imageCtxCache ? state.imageCtxCache.get(img.id) : '';
+          if (cached) img.ctxDataUrl = cached;
+          else {
+            const made = await downscaleDataUrl(img.dataUrl, 960, 0.7);
+            if (made) { img.ctxDataUrl = made; if (img.id && state.imageCtxCache) state.imageCtxCache.set(img.id, made); }
+          }
+        }
+        if (img.ctxDataUrl && img.ctxDataUrl.length < img.dataUrl.length) {
+          total += img.ctxDataUrl.length - img.dataUrl.length;
+          img.dataUrl = img.ctxDataUrl;
+          touched++;
+        }
+      }
+    }
+    // 第二轮：如果还是偏大，再把较早图片降一级（仍保留图片，不丢消息）
+    const limits = [[720, 0.62], [560, 0.56], [420, 0.5]];
+    for (let level = 0; level < limits.length && total > 9_000_000; level++) {
+      const [edge, quality] = limits[level];
+      setStatus('长对话图片较多，正在进一步压缩较早的图片…');
+      for (const { m } of older) {
+        for (const img of m.images) {
+          const made = await downscaleDataUrl(img.dataUrl, edge, quality);
+          if (made && made.length < img.dataUrl.length) {
+            total += made.length - img.dataUrl.length;
+            img.dataUrl = made;
+            if (img.id && state.imageCtxCache) state.imageCtxCache.set(img.id, made);
+            touched++;
+          }
+        }
+      }
+    }
+    // 最后保底：仍超过 28MB 时，从最老的图片开始省略，并明确写入文字说明（文字与本地原图均不丢）
+    if (total > 28_000_000) {
+      setStatus('长对话内容非常多，正在精简最早期的图片附件…');
+      for (const { m } of older) {
+        if (total <= 28_000_000) break;
+        for (const img of m.images) total -= (img.dataUrl || '').length;
+        m.images = [];
+        m.content = (m.content ? m.content + '\n' : '') + '[较早的图片因单次传输上限未随本次请求发送；原图仍完整保存在本地对话中]';
+      }
+    }
+    if (touched > 0 && total > 26_000_000) {
+      // 极端情况仍超限：提示用户，但继续发送已压缩内容
+      showToast('长对话内容非常大，已自动精简部分较早的图片附件', 'info');
+    }
+    stream && (stream.assistant.statusText = '');
+    return payload;
   }
   function submitMessage(textOverride, opts) {
     opts = opts || {};
@@ -985,6 +1104,8 @@
     };
     armWatchdog();
     try {
+      payload = await optimizeHistoryPayload(payload, stream);
+      armWatchdog();
       if (isClientMode()) {
         const clientCfg = window.ZWClientAI.loadConfig();
         await window.ZWClientAI.streamChat({

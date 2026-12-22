@@ -37,13 +37,15 @@
     if (!raw || typeof raw !== 'object') return null;
     const dataUrl = typeof raw.dataUrl === 'string' ? raw.dataUrl : '';
     if (!/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(dataUrl) || dataUrl.length > 4000000) return null;
-    return {
+    const out = {
       id: String(raw.id || uid('img')),
       name: String(raw.name || '题目图片').slice(0, 80),
       dataUrl,
       width: Number(raw.width) || 0,
       height: Number(raw.height) || 0,
     };
+    if (typeof raw.ctxDataUrl === 'string' && /^data:image\/(?:png|jpeg|jpg|webp);base64,/i.test(raw.ctxDataUrl) && raw.ctxDataUrl.length <= 1200000) out.ctxDataUrl = raw.ctxDataUrl;
+    return out;
   }
 
   function normalizeMessage(raw, fallbackTime) {
