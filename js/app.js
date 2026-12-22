@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.6.0';
+  const APP_VERSION = '1.7.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -2265,8 +2265,12 @@
     }
     return r;
   }
+  function effectiveReviewResult(result, hintUsed) {
+    return hintUsed && result === 'good' ? 'hard' : result;
+  }
   function scheduleReviewResult(questionId, result, meta = {}) {
     ensureReviewData();
+    result = effectiveReviewResult(result, meta.hintUsed);
     const now = Date.now();
     let r = findReview(questionId);
     if (!r) r = addToReview(questionId, now) || { id: uid('rev'), questionId, stage: 0, dueAt: now, lastReviewedAt: 0, lapses: 0, createdAt: now };
@@ -2293,9 +2297,18 @@
   }
   function reviewOverviewStats() {
     ensureReviewData();
-    const today = startOfDay(Date.now());
-    const logs = D.reviewLogs.filter((l) => l.at >= today);
-    const good = logs.filter((l) => l.result === 'good').length;
+    const now = Date.now();
+    const today = startOfDay(now);
+    const logs = D.reviewLogs.filter((l) => l.at >= today && l.at <= now);
+    // 导入的日志不一定按时间排列；同日重做不覆盖每题首答。
+    const firstByQuestion = new Map();
+    for (const log of logs) {
+      const first = firstByQuestion.get(log.questionId);
+      if (!first || log.at < first.at) firstByQuestion.set(log.questionId, log);
+    }
+    const independent = (l) => effectiveReviewResult(l.result, l.hintUsed) === 'good';
+    const good = logs.filter(independent).length;
+    const firstGood = [...firstByQuestion.values()].filter(independent).length;
     const active = D.reviews.filter((r) => D.notes.some((n) => n.id === r.questionId && !n.mastered));
     const upcoming = active.filter((r) => r.dueAt > Date.now()).sort((a, b) => a.dueAt - b.dueAt)[0] || null;
     const since = Date.now() - 30 * 86400000;
@@ -2305,6 +2318,8 @@
     return {
       due: dueReviewCount(), activeCards: active.length, todayCount: logs.length, goodToday: good,
       accuracy: logs.length ? Math.round((good / logs.length) * 100) + '%' : '—',
+      firstCount: firstByQuestion.size, firstGood,
+      firstAccuracy: firstByQuestion.size ? Math.round(100 * firstGood / firstByQuestion.size) + '%' : '—',
       upcoming, patterns,
     };
   }
@@ -2368,7 +2383,9 @@
           '<div class="review-rate"><h3>诚实评价这一步</h3><p>不是评价自己聪明不聪明，只是决定下次什么时候再见到它。</p><div class="review-rate-grid">' +
           '<button type="button" class="review-rate-btn again" data-action="review-rate" data-result="again"><b>' + I('refresh') + '还是不会</b><small>10 分钟后再来，重新打基础</small></button>' +
           '<button type="button" class="review-rate-btn hard" data-action="review-rate" data-result="hard"><b>' + I('bulb') + '提示/解析后会</b><small>明天再独立做一遍</small></button>' +
-          '<button type="button" class="review-rate-btn good" data-action="review-rate" data-result="good"><b>' + I('check') + '独立做对</b><small>下次按 ' + (REVIEW_LADDER_DAYS[Math.min(4, Number(card && card.stage) || 0)] || 30) + ' 天后复习</small></button>' +
+          (session.hintUsed
+            ? '<p>本题已看提示，这次不计为独立做对。若已做对，选「提示/解析后会」，明天再闭卷试试。</p>'
+            : '<button type="button" class="review-rate-btn good" data-action="review-rate" data-result="good"><b>' + I('check') + '独立做对</b><small>下次按 ' + (REVIEW_LADDER_DAYS[Math.min(4, Number(card && card.stage) || 0)] || 30) + ' 天后复习</small></button>') +
           '</div></div>';
       }
     }
@@ -2415,6 +2432,7 @@
       '<div class="review-toolbar"><button type="button" class="btn primary" data-action="start-review"' + (st.due ? '' : ' disabled') + '>' + I('refresh') + '开始今日再战（' + st.due + ' 题）</button>' +
       (notEnrolled > 0 ? '<button type="button" class="btn soft" data-action="enroll-notes-review">' + I('plus') + '把 ' + notEnrolled + ' 道未掌握错题加入复习</button>' : '') +
       '<button type="button" class="btn ghost" data-action="page" data-page="notes">' + I('bookmark') + '打开错题本</button></div>' +
+      (st.firstCount ? '<p class="review-footnote">今日首答独立做对率：<b>' + st.firstAccuracy + '（' + st.firstGood + '/' + st.firstCount + ' 题）</b>。每题只看今天第一次自评，使用提示不算独立做对。上方统计包含重做。</p>' : '') +
       empty + dueList + patternsHtml +
       '<p class="review-footnote">间隔规则：不会 → 10 分钟后再来；提示或解析后会 → 明天再做；独立做对 → 按 1、3、7、14、30 天逐步拉长。所有复习记录只保存在本机，并随备份一起导出。</p>' +
       '</div></div>';
@@ -2430,6 +2448,8 @@
   function rateReview(result) {
     const s = state.reviewSession;
     if (!s || s.idx >= s.ids.length) return;
+    if (!s.showAnswer || s.pendingResult || !['again', 'hard', 'good'].includes(result)) return;
+    result = effectiveReviewResult(result, s.hintUsed);
     // 「不会 / 提示后会」先问一个错因标签，再写入调度；「独立做对」直接记录
     if (result === 'again' || result === 'hard') { s.pendingResult = result; renderReviewPage(); return; }
     finishReviewRating(result, '');
@@ -3459,7 +3479,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222g', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222h', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };

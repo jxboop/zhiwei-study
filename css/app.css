@@ -1069,3 +1069,6 @@ html[data-theme="dark"] .btn.primary { color: #f2faf7; background: linear-gradie
 .error-pattern-card small { display: block; margin-top: 4px; color: var(--text-2); font-size: 11.5px; line-height: 1.6; }
 .review-error-patterns .review-footnote { margin-top: 10px; }
 @media (max-width: 720px) { .error-pattern-grid { grid-template-columns: 1fr; } }
+
+/* 提示后不计独立做对：说明横跨评分按钮网格（v1.7.0，GPT 开发者沙箱贡献） */
+.review-rate-grid > p { grid-column: 1 / -1; margin: 0; padding: 10px 12px; border-radius: 12px; background: var(--warm-soft); color: var(--text); font-size: 13px; line-height: 1.7; }
