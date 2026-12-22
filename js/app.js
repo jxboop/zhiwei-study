@@ -33,6 +33,9 @@
   };
 
   let activeStream = null;
+  const runningJobs = new Map(); // jobId -> stream（电脑端后台思考任务）
+  const jobByConv = new Map();   // convId -> stream
+  const resumeInFlight = new Set();
   const drafts = new Map();
   let saveTimer = null;
   let toastTimer = null;
@@ -383,6 +386,7 @@
       const lastMsg = c.messages[c.messages.length - 1];
       let snippet = lastMsg ? (lastMsg.role === 'assistant' && lastMsg.error && !lastMsg.content ? '上次回答未完成' : MD.plainText(lastMsg.content || '')) : '';
       if (!snippet && lastMsg && lastMsg.images && lastMsg.images.length) snippet = '[图片]';
+      if (jobByConv.has(c.id)) snippet = '⏳ 后台思考中…切换页面或开新对话不会中断';
       if (snippet.length > 42) snippet = snippet.slice(0, 42) + '…';
       const active = state.page === 'chat' && c.id === D.activeId;
       html += '<div class="hist-row' + (active ? ' active' : '') + (c.pinned ? ' pinned' : '') + '" data-conv-id="' + esc(c.id) + '">' +
@@ -441,7 +445,6 @@
   }
   function startNewChat(mode, opts) {
     opts = opts || {};
-    if (activeStream) activeStream.controller.abort();
     closeSidebar();
     D.conversations = D.conversations.filter((c) => c.messages.length > 0);
     const m = mode === 'chat' ? 'chat' : 'solve';
@@ -451,6 +454,7 @@
     };
     D.conversations.unshift(conv);
     D.activeId = conv.id;
+    activeStream = jobByConv.get(conv.id) || null;
     D.settings.mode = m;
     state.page = 'chat';
     state.autoScroll = true;
@@ -467,7 +471,6 @@
       focusComposer();
       return;
     }
-    if (activeStream) activeStream.controller.abort();
     closeSidebar();
     if (state.page === 'chat' && cur && cur.messages.length === 0) {
       cur.mode = m;
@@ -491,9 +494,9 @@
   function switchConversation(id) {
     const conv = getConv(id);
     if (!conv) return;
-    if (activeStream) activeStream.controller.abort();
     closeSidebar();
     D.activeId = conv.id;
+    activeStream = jobByConv.get(conv.id) || null;
     D.settings.mode = conv.mode;
     state.page = 'chat';
     state.autoScroll = true;
@@ -1123,6 +1126,209 @@
       throw err;
     }
   }
+
+  /* ---------------- 电脑端后台任务：轮询快照 + 重连 ---------------- */
+  function applyJobSnapshot(stream, job) {
+    if (!stream || !job) return;
+    const a = stream.assistant;
+    if (typeof job.content === 'string' && job.content !== a.content) a.content = job.content;
+    if (typeof job.reasoning === 'string' && job.reasoning !== a.reasoning) a.reasoning = job.reasoning;
+    if (job.model) a.model = String(job.model);
+    if (job.status === 'running') {
+      a.statusText = job.statusText || (!a.content && !a.reasoning ? '已交给电脑端后台思考，切换页面或开新对话都不会中断…' : '');
+    } else {
+      a.statusText = '';
+    }
+    scheduleStreamPaint(stream);
+    const now = Date.now();
+    if (job.status === 'running' && now - (stream.lastPartialPersist || 0) > 1800 && D.conversations.includes(stream.conv)) {
+      stream.lastPartialPersist = now;
+      persistSoon(200);
+    }
+  }
+  function waitForJob(stream) {
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      let finished = false;
+      let polling = false;
+      let again = false;
+      let fails = 0;
+      const cleanup = () => { if (timer) { clearTimeout(timer); timer = null; } stream.jobPollNow = null; stream.jobWaiter = null; };
+      const finish = (err, job) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        if (err) reject(err); else resolve(job);
+      };
+      const schedule = (ms) => {
+        if (finished) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => { timer = null; tick(); }, ms);
+      };
+      const tick = async () => {
+        if (finished) return;
+        if (polling) { again = true; return; }
+        polling = true;
+        try {
+          const res = await fetch(apiUrl('jobs/' + encodeURIComponent(stream.jobId)), { cache: 'no-store' });
+          if (res.status === 404) {
+            const e = new Error('后台任务不存在或已过期，请点击重试。');
+            e.code = 'job_not_found';
+            e.fatal = true;
+            throw e;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            const e = new Error((data.error && data.error.message) || ('读取后台进度失败（HTTP ' + res.status + '）'));
+            e.code = (data.error && data.error.code) || 'job_poll_error';
+            throw e;
+          }
+          fails = 0;
+          const job = data.job;
+          applyJobSnapshot(stream, job);
+          if (job.status === 'done') { finish(null, job); return; }
+          if (job.status === 'error') {
+            const e = new Error((job.error && job.error.message) || '生成失败，请重试。');
+            e.code = (job.error && job.error.code) || 'error';
+            finish(e); return;
+          }
+          if (job.status === 'cancelled') {
+            const e = new Error('已停止生成。');
+            e.code = 'aborted';
+            e.name = 'AbortError';
+            finish(e); return;
+          }
+          schedule(600);
+        } catch (err) {
+          if (err && err.fatal) { finish(err); return; }
+          if (!document.hidden) fails++; else fails = 0;
+          if (fails >= 60) {
+            const e = new Error('暂时连不上电脑端服务，未能获取后台回答。请确认电脑和知微仍在运行，回到页面后会自动重连。');
+            e.code = 'network';
+            finish(e); return;
+          }
+          schedule(document.hidden ? 3000 : 1200);
+        } finally {
+          polling = false;
+          if (again && !finished) { again = false; tick(); }
+        }
+      };
+      stream.jobPollNow = () => {
+        if (finished) return;
+        fails = 0;
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (polling) { again = true; return; }
+        tick();
+      };
+      stream.jobWaiter = { resolve: (job) => finish(null, job), reject: (err) => finish(err) };
+      tick();
+    });
+  }
+  function detachJobStream(stream) {
+    if (!stream) return;
+    if (stream.jobId) {
+      runningJobs.delete(stream.jobId);
+      if (jobByConv.get(stream.convId) === stream) jobByConv.delete(stream.convId);
+    }
+    if (activeStream === stream) activeStream = null;
+    if (stream.rafId) { try { cancelAnimationFrame(stream.rafId); } catch (e) { /* ignore */ } stream.rafId = 0; stream.paintScheduled = false; }
+  }
+  function cancelJobStream(stream) {
+    if (!stream) return;
+    stream.abortKind = 'user';
+    try { stream.controller.abort(); } catch (e) { /* ignore */ }
+    if (stream.jobId) {
+      fetch(apiUrl('jobs/' + encodeURIComponent(stream.jobId) + '/cancel'), { method: 'POST' }).catch(() => {});
+    }
+  }
+  function cancelAllJobs() {
+    for (const s of [...runningJobs.values()]) cancelJobStream(s);
+    runningJobs.clear();
+    jobByConv.clear();
+    activeStream = null;
+  }
+  async function finishResumedJob(stream) {
+    const { conv, assistant } = stream;
+    try {
+      const job = await waitForJob(stream);
+      if (job.model) assistant.model = String(job.model);
+      if (job.usage && typeof job.usage === 'object') assistant.usage = job.usage;
+      if (Number.isFinite(Number(job.latencyMs))) assistant.latencyMs = Number(job.latencyMs);
+      if (job.finishReason) assistant.finishReason = String(job.finishReason);
+      assistant.statusText = '';
+      assistant.stopped = false;
+      delete assistant.jobId;
+      state.upstreamStatus = { ok: true, at: Date.now() };
+    } catch (err) {
+      assistant.statusText = '';
+      assistant.stopped = false;
+      delete assistant.jobId;
+      if (err && (err.name === 'AbortError' || err.code === 'aborted')) {
+        if (assistant.content || assistant.reasoning) assistant.stopped = true;
+        else { const idx = conv.messages.findIndex((m) => m.id === assistant.id); if (idx >= 0) conv.messages.splice(idx, 1); }
+      } else {
+        assistant.error = (err && err.message) || '生成失败，请重试。';
+        assistant.errorCode = (err && err.code) || 'error';
+        if (['auth', 'no_key', 'forbidden', 'balance', 'network', 'timeout', 'rate_limit', 'upstream', 'interrupted'].includes(assistant.errorCode)) {
+          state.upstreamStatus = { ok: false, message: assistant.error, code: assistant.errorCode, at: Date.now() };
+        }
+      }
+    } finally {
+      detachJobStream(stream);
+      if (D.conversations.includes(conv)) { conv.updatedAt = Date.now(); persistSoon(20); }
+      renderTopbar(); renderSidebar();
+      if (state.page === 'chat' && D.activeId === conv.id) renderChatPage();
+    }
+  }
+  async function resumePendingJobs() {
+    if (!state.backend) return;
+    const supported = !isClientMode() && Boolean(state.backend.capabilities && state.backend.capabilities.jobs);
+    let changed = false;
+    for (const conv of (D.conversations || [])) {
+      for (const msg of (conv.messages || [])) {
+        if (!msg || msg.role !== 'assistant' || !msg.jobId || msg.error) continue;
+        if (runningJobs.has(msg.jobId) || resumeInFlight.has(msg.jobId)) continue;
+        const jobId = msg.jobId;
+        if (!supported) {
+          delete msg.jobId;
+          msg.error = '电脑端后台任务无法在当前模式接续，请点击重试。';
+          msg.errorCode = 'interrupted';
+          changed = true;
+          continue;
+        }
+        resumeInFlight.add(jobId);
+        let job = null;
+        try {
+          const res = await fetch(apiUrl('jobs/' + encodeURIComponent(jobId)), { cache: 'no-store' });
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 404) {
+            delete msg.jobId;
+            msg.error = '后台任务已过期或不存在，请点击重试。';
+            msg.errorCode = 'job_not_found';
+            changed = true;
+            continue;
+          }
+          if (!res.ok || !data.ok) continue; // 暂时性错误：保留 jobId，回到前台时再试
+          job = data.job;
+        } catch (e) {
+          continue;
+        } finally {
+          resumeInFlight.delete(jobId);
+        }
+        if (!job || msg.jobId !== jobId) continue;
+        const stream = { convId: conv.id, msgId: msg.id, conv, assistant: msg, controller: new AbortController(), paintScheduled: false, done: null, jobId };
+        runningJobs.set(stream.jobId, stream);
+        jobByConv.set(conv.id, stream);
+        applyJobSnapshot(stream, job);
+        if (job.status === 'running' && D.activeId === conv.id && state.page === 'chat') {
+          activeStream = stream;
+          renderChatPage();
+        }
+        finishResumedJob(stream);
+      }
+    }
+    if (changed) persistSoon(20);
+  }
   async function runStream(stream, payload) {
     const { conv, assistant, controller } = stream;
     let watchdog = null;
@@ -1139,7 +1345,35 @@
       armWatchdog();
       assistant.statusText = '正在发送上下文（约 ' + (payloadCharSize(payload) / 1048576).toFixed(1) + ' MB）…';
       scheduleStreamPaint(stream);
-      if (isClientMode()) {
+      const useJobs = !isClientMode() && Boolean(state.backend && state.backend.capabilities && state.backend.capabilities.jobs);
+      if (useJobs) {
+        if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+        assistant.statusText = '正在把问题交给电脑端后台思考…';
+        scheduleStreamPaint(stream);
+        const res = await fetch(apiUrl('jobs/chat'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: conv.mode, messages: payload }),
+        });
+        let data = null;
+        try { data = await res.json(); } catch (e) { /* ignore */ }
+        if (!res.ok || !data || !data.ok) {
+          const err = new Error((data && data.error && data.error.message) || ('请求失败（HTTP ' + res.status + '）'));
+          err.code = (data && data.error && data.error.code) || 'http_error';
+          throw err;
+        }
+        const job = data.job;
+        stream.jobId = job.id;
+        assistant.jobId = job.id;
+        runningJobs.set(job.id, stream);
+        jobByConv.set(conv.id, stream);
+        applyJobSnapshot(stream, job);
+        persistSoon(20);
+        renderSidebar();
+        const finalJob = await waitForJob(stream);
+        delete assistant.jobId;
+        stream.done = { type: 'done', model: finalJob.model, usage: finalJob.usage, finishReason: finalJob.finishReason, latencyMs: finalJob.latencyMs };
+      } else if (isClientMode()) {
         const clientCfg = window.ZWClientAI.loadConfig();
         await window.ZWClientAI.streamChat({
           cfg: clientCfg,
@@ -1230,6 +1464,11 @@
       }
     } finally {
       if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+      if (stream.jobId) {
+        runningJobs.delete(stream.jobId);
+        if (jobByConv.get(conv.id) === stream) jobByConv.delete(conv.id);
+        if (assistant.jobId) delete assistant.jobId;
+      }
       if (stream.rafId) { try { cancelAnimationFrame(stream.rafId); } catch (e) { /* ignore */ } stream.rafId = 0; stream.paintScheduled = false; }
       if (activeStream === stream) activeStream = null;
       if (D.conversations.includes(conv)) {
@@ -1238,13 +1477,19 @@
       }
       renderTopbar();
       renderSidebar();
-      if (state.page === 'chat') renderChatPage();
+      if (state.page === 'chat' && D.activeId === conv.id) renderChatPage();
     }
   }
   function stopStream() {
     if (activeStream) {
       activeStream.abortKind = 'user';
       activeStream.controller.abort();
+      if (activeStream.jobId) {
+        const stream = activeStream;
+        fetch(apiUrl('jobs/' + encodeURIComponent(stream.jobId) + '/cancel'), { method: 'POST' })
+          .catch(() => {})
+          .finally(() => { try { if (stream.jobPollNow) stream.jobPollNow(); } catch (e) { /* ignore */ } });
+      }
       const btn = $('#sendBtn');
       if (btn) btn.disabled = true;
       showToast('正在停止…');
@@ -1439,7 +1684,6 @@
     const note = D.notes.find((n) => n.id === id);
     if (!note) return;
     closeModal();
-    if (activeStream) activeStream.controller.abort();
     const rawQ = String(note.question || '').trim().slice(0, 6000);
     let text = rawQ
       ? '请根据下面这道题，给我出一道同类型的变式题（先不要给答案），等我做完再帮我批改：\n\n' + rawQ
@@ -1754,7 +1998,7 @@
       message: '导入后会覆盖当前浏览器里的对话、错题本和偏好设置。建议先导出当前数据留底。',
       confirmLabel: '覆盖并恢复',
       onConfirm: async () => {
-        if (activeStream) activeStream.controller.abort();
+        cancelAllJobs();
         D = imported;
         await persistNow();
         closeModal();
@@ -1770,7 +2014,7 @@
     });
   }
   function clearAllConversations() {
-    if (activeStream) activeStream.controller.abort();
+    cancelAllJobs();
     D.conversations = [];
     D.activeId = null;
     state.page = 'chat';
@@ -1782,7 +2026,7 @@
     showToast('对话已清空，错题本保留');
   }
   function resetAllData() {
-    if (activeStream) activeStream.controller.abort();
+    cancelAllJobs();
     D = Store.makeDefaultState();
     state.page = 'chat'; state.historyQuery = ''; state.notesFilter = 'all'; state.notesQuery = ''; state.symbolsOpen = false;
     const hi = $('#historySearch'); if (hi) hi.value = '';
@@ -1858,7 +2102,8 @@
           message: '「' + c.title + '」将从本机删除，无法恢复。已经收进错题本的题目不会被删除。',
           confirmLabel: '删除对话', danger: true,
           onConfirm: async () => {
-            if (activeStream && activeStream.convId === c.id) activeStream.controller.abort();
+            const running = jobByConv.get(c.id) || (activeStream && activeStream.convId === c.id ? activeStream : null);
+            if (running) { cancelJobStream(running); if (activeStream === running) activeStream = null; }
             D.conversations = D.conversations.filter((x) => x.id !== c.id);
             if (D.activeId === c.id) {
               const next = D.conversations.filter((x) => x.messages.length > 0).sort((a, b) => b.updatedAt - a.updatedAt)[0];
@@ -2099,7 +2344,12 @@
         addImageFiles(files);
       }
     });
-    document.addEventListener('visibilitychange', () => { if (document.hidden) persistNow(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { persistNow(); return; }
+      // 回到页面：立刻拉一次后台任务快照，并尝试接续尚未恢复的任务
+      for (const s of runningJobs.values()) { try { if (s.jobPollNow) s.jobPollNow(); } catch (e) { /* ignore */ } }
+      if (state.backend) resumePendingJobs().catch(() => {});
+    });
     window.addEventListener('pagehide', () => { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; Store.saveNow(D).catch(() => {}); } });
   }
 
@@ -2123,7 +2373,7 @@
       // 修复旧版卡住后留下的空回答占位：页面被关闭/连接中断后，不该永远停在「加载中」
       for (const c of (D.conversations || [])) {
         for (const m of (c.messages || [])) {
-          if (m && m.role === 'assistant' && !m.error && !m.stopped && !m.content && !m.reasoning) {
+          if (m && m.role === 'assistant' && !m.jobId && !m.error && !m.stopped && !m.content && !m.reasoning) {
             m.error = '上次回答没有完成（连接中断或页面被关闭），请点击「重试」再发一次。';
             m.errorCode = 'interrupted';
             recovered++;
@@ -2161,7 +2411,7 @@
       renderAll();
       updateThemeButtons();
       uiReady = true;
-      refreshBackend().then(() => { renderSidebar(); });
+      refreshBackend().then(() => { renderSidebar(); resumePendingJobs().catch(() => {}); });
     } catch (e) {
       try { showToast('启动时遇到一点问题，已跳过部分恢复。', 'error'); } catch (e2) { /* ignore */ }
       if (!uiReady) {

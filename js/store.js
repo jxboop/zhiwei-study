@@ -66,6 +66,7 @@
       if (typeof raw.model === 'string' && raw.model) msg.model = raw.model;
       if (typeof raw.error === 'string' && raw.error) msg.error = raw.error;
       if (raw.errorCode) msg.errorCode = String(raw.errorCode);
+      if (typeof raw.jobId === 'string' && raw.jobId) msg.jobId = raw.jobId.slice(0, 120);
       if (Number.isFinite(Number(raw.latencyMs)) && Number(raw.latencyMs) > 0) msg.latencyMs = Number(raw.latencyMs);
       if (raw.usage && typeof raw.usage === 'object') {
         msg.usage = {
