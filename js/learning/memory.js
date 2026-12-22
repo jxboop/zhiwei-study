@@ -56,6 +56,7 @@
       source: e.source && typeof e.source === 'object' ? { type: str(e.source.type, 30), convId: str(e.source.convId, 100), messageId: str(e.source.messageId, 100), noteId: str(e.source.noteId, 100), reviewLogId: str(e.source.reviewLogId, 100) } : {},
       observation: e.observation && typeof e.observation === 'object' ? { result: str(e.observation.result, 20), hintUsed: Boolean(e.observation.hintUsed), errorTag: str(e.observation.errorTag, 24), ...(e.observation.note ? { note: str(e.observation.note, 160) } : {}) } : {},
       origin: ['deterministic', 'user_explicit', 'model_extracted', 'user_confirmed'].includes(e.origin) ? e.origin : 'deterministic', status: ['accepted', 'candidate', 'suppressed'].includes(e.status) ? e.status : 'accepted', occurredAt: Number(e.occurredAt) || 0,
+      provenance: e.provenance === 'ai' ? 'ai' : 'rule', ...(Number.isFinite(Number(e.confidence)) ? { confidence: Math.max(0, Math.min(1, Number(e.confidence))) } : {}), ...(e.evidence ? { evidence: str(e.evidence, 100), preferenceKey: str(e.preferenceKey, 40), value: str(e.value, 240) } : {}),
     }));
     base.episodes = arr(raw.episodes).slice(-1000); base.checkpoints = arr(raw.checkpoints).slice(-200); base.suppressions = arr(raw.suppressions).slice(-500);
     base.conceptStates = arr(raw.conceptStates).slice(0, 300); base.mistakePatterns = arr(raw.mistakePatterns).slice(0, 100);
@@ -72,7 +73,7 @@
   }
   function normalizeSettings(raw) {
     const s = raw && typeof raw === 'object' ? raw : {};
-    return { memoryEnabled: s.memoryEnabled === true, memoryExtraction: ['local', 'ai'].includes(s.memoryExtraction) ? s.memoryExtraction : 'local', memoryPersonalization: s.memoryPersonalization !== false, memoryHistoryImport: s.memoryHistoryImport === true };
+    return { memoryEnabled: s.memoryEnabled === true, memoryExtraction: ['local', 'ai'].includes(s.memoryExtraction) ? s.memoryExtraction : 'local', memoryPersonalization: s.memoryPersonalization !== false, memoryHistoryImport: s.memoryHistoryImport === true, memoryAiConsent: s.memoryAiConsent === true };
   }
   function detectConcepts(text) {
     const s = String(text || '').toLowerCase(); if (!s) return [];
@@ -173,9 +174,38 @@
     return { scanned, skipped, episodes, candidates };
   }
   function sourceDigest(msgs) { let h = 0x811c9dc5; const mix = (s) => { for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } }; for (const m of msgs) { mix(m.id || ''); mix(String((m.content || '').length)); mix(m.content || ''); } return ('00000000' + (h >>> 0).toString(16)).slice(-8); }
+  function ingestAiCandidates(state, convId, candidates) {
+    ensure(state); if (!state.settings.memoryEnabled) return { added: 0, reason: 'disabled' };
+    const conv = (state.conversations || []).find((c) => c.id === convId); if (!conv || !Array.isArray(candidates)) return { added: 0, reason: 'no_conversation' };
+    const byId = new Map((conv.messages || []).filter((m) => m && m.role === 'user' && typeof m.content === 'string').map((m) => [m.id, m.content]));
+    const suppressions = new Set((state.memory.suppressions || []).map((s) => s.sourceKey)); let added = 0, dupes = 0, suppressed = 0;
+    const prefValues = { explanation_style: ['intuition_then_formal', 'formal_then_intuition', 'visual_first'], example_first: ['true', 'false'], step_by_step: ['detailed', 'concise'], practice_pace: ['slow', 'normal', 'fast'] };
+    for (const c of candidates) {
+      if (!c || !['difficulty', 'goal', 'preference'].includes(c.type)) continue; if (!(Number(c.confidence) >= 0.75)) continue;
+      const value = str(c.value, 240), evidence = str(c.evidence, 100); if (!value || !evidence) continue;
+      const ids = Array.isArray(c.sourceMessageIds) ? c.sourceMessageIds.filter((id) => byId.has(id)) : []; if (!ids.length || !ids.some((id) => byId.get(id).includes(evidence))) continue;
+      const knowledgeId = str(c.knowledgeId, 60); if (knowledgeId && !CONCEPTS.some((x) => x.id === knowledgeId)) continue; if (c.type === 'difficulty' && !knowledgeId) continue;
+      let preferenceKey = ''; if (c.type === 'preference') { preferenceKey = str(c.preferenceKey, 40); if (!prefValues[preferenceKey] || !prefValues[preferenceKey].includes(value)) continue; }
+      const type = c.type === 'difficulty' ? 'difficulty_reported' : (c.type === 'goal' ? 'goal_declared' : 'preference_stated');
+      const norm = value.toLowerCase().replace(/\s+/g, ' '); const dedupe = [type, knowledgeId || preferenceKey, norm].join('|'); const sourceKey = 'ai:' + dedupe;
+      if (suppressions.has(sourceKey)) { suppressed++; continue; } if (state.memory.events.some((e) => e.sourceKey === sourceKey)) { dupes++; continue; }
+      state.memory.events.push({ id: 'evt_ai_' + sourceDigest([{ id: dedupe, content: dedupe }]), schemaVersion: 1, type, sourceKey, conceptIds: knowledgeId ? [knowledgeId] : [], source: { type: 'ai_extract', convId, messageId: ids[0], messageIds: ids }, observation: { result: 'candidate', hintUsed: false, errorTag: '', note: value, confidence: Number(c.confidence), evidence }, origin: 'model_extracted', status: 'candidate', provenance: 'ai', confidence: Number(c.confidence), evidence, preferenceKey, value, occurredAt: nowMs() });
+      added++;
+    }
+    return { added, dupes, suppressed };
+  }
   function resolveCandidateEvent(state, eventId, decision) {
     ensure(state); const ev = state.memory.events.find((e) => e.id === eventId && e.status === 'candidate'); if (!ev) return false;
-    if (decision === 'confirm') { ev.status = 'accepted'; ev.origin = 'user_confirmed'; ev.observation = { ...ev.observation, result: ev.type === 'goal_declared' ? 'reported' : 'reported' }; recomputeDerived(state); return true; }
+    if (decision === 'confirm') {
+      ev.status = 'accepted'; ev.origin = 'user_confirmed'; const value = str(ev.value || ev.observation.note, 240);
+      if (ev.type === 'preference_stated' && ev.preferenceKey && ev.preferenceKey !== 'goal' && ev.preferenceKey !== 'examDate' && ev.preferenceKey !== 'preference') {
+        const now = nowMs(); const old = (state.memory.preferences || []).filter((p) => p.key !== ev.preferenceKey); old.push({ key: ev.preferenceKey, value, origin: 'user_confirmed', status: 'confirmed', updatedAt: now }); state.memory.preferences = old;
+        if (ev.preferenceKey === 'explanation_style') state.learner.profile.explanationStyle = value;
+      } else if (ev.type === 'goal_declared' && value) {
+        const goal = (state.learner.goals || []).find((g) => g.title === value); if (!goal) state.learner.goals.push({ id: 'goal_' + nowMs().toString(36), title: value, subjectId: ev.conceptIds && ev.conceptIds[0] ? (CONCEPTS.find((c) => c.id === ev.conceptIds[0]) || {}).subject || '' : '', targetDate: '', status: 'active', origin: 'user_confirmed', updatedAt: nowMs() });
+      }
+      ev.observation = { ...ev.observation, result: 'reported' }; recomputeDerived(state); return true;
+    }
     if (decision === 'reject' || decision === 'delete') {
       state.memory.suppressions.push({ sourceKey: ev.sourceKey, type: ev.type, at: nowMs() }); if (state.memory.suppressions.length > 500) state.memory.suppressions = state.memory.suppressions.slice(-500);
       state.memory.events = state.memory.events.filter((e) => e.id !== eventId); recomputeDerived(state); return true;
@@ -240,6 +270,10 @@
     if (p.examDate) { const today = new Date(now); const td = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`; if (p.examDate >= td) lines.push(`考试日（自填）：${p.examDate}（今天 ${td}）`); }
     if (p.preference) lines.push('讲解偏好（自述）：' + JSON.stringify(str(p.preference, 200)));
     if (p.explanationStyle) lines.push('偏好风格（自述）：' + JSON.stringify(str(p.explanationStyle, 80)));
+    for (const key of ['explanation_style', 'example_first', 'step_by_step', 'practice_pace']) {
+      const pref = (state.memory.preferences || []).find((x) => x.key === key && x.status === 'confirmed' && (x.origin === 'user_confirmed' || x.origin === 'explicit' || x.origin === 'manual'));
+      if (pref) lines.push('已确认偏好（' + key + '）：' + JSON.stringify(str(pref.value, 120)));
+    }
     const ranked = rankConcepts(state, query, now); const rel = ranked.map((r) => r.conceptId); const detail = [];
     for (const r of ranked) {
       const c = r.state, ev = r.evaluation; const label = c.independent > 0 || c.failed + c.hinted > 0 ? ev.effectiveLabel : (c.statusLabel || ev.effectiveLabel);
@@ -271,7 +305,8 @@
     ensure(state); const p = state.learner.profile; const now = nowMs();
     p.goal = str(goal, 200); p.preference = str(preference, 240); p.explanationStyle = str(explanationStyle, 80);
     p.examDate = typeof examDate === 'string' && /^[1-9]\d{3}-\d\d-\d\d$/.test(examDate) && Number.isFinite(Date.parse(examDate)) ? examDate : ''; p.updatedAt = now;
-    state.memory.preferences = [
+    const keep = (state.memory.preferences || []).filter((x) => !['goal', 'examDate', 'preference'].includes(x.key));
+    state.memory.preferences = [...keep,
       { key: 'goal', value: p.goal, origin: 'manual', status: p.goal ? 'confirmed' : 'candidate', updatedAt: now },
       { key: 'examDate', value: p.examDate, origin: 'manual', status: p.examDate ? 'confirmed' : 'candidate', updatedAt: now },
       { key: 'preference', value: p.preference, origin: 'manual', status: p.preference ? 'confirmed' : 'candidate', updatedAt: now },
@@ -280,6 +315,6 @@
   function clearMemory(state) {
     ensure(state); state.memory = makeDefaultMemory(); state.learner = normalizeLearner(null); state.settings.memoryEnabled = false;
   }
-  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
+  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, ingestAiCandidates, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
   root.ZWMemory = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

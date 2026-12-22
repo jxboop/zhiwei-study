@@ -1117,3 +1117,12 @@ html[data-theme="dark"] .btn.primary { color: #f2faf7; background: linear-gradie
 .memory-due-row b { font-size: 13.5px; } .memory-due-row small { display: block; margin-top: 3px; color: var(--text-2); font-size: 11.5px; line-height: 1.65; }
 .memory-status.needs_review { background: var(--warm-soft); color: var(--warm-ink); }
 @media (max-width: 720px) { .memory-due-row { flex-direction: column; align-items: flex-start; } }
+
+/* AI 语义提取候选（GPT 任务块 3.2，v1.11.0） */
+.memory-ai-tag, .memory-rule-tag { display: inline-block; margin-right: 5px; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 650; vertical-align: 1px; }
+.memory-ai-tag { background: var(--accent-soft); color: var(--accent-ink); } .memory-rule-tag { background: var(--line); color: var(--text-2); }
+.memory-source-link { display: inline; padding: 0; border: 0; background: none; color: var(--accent-ink); font: inherit; font-size: 11px; text-decoration: underline; cursor: pointer; }
+.memory-ai-list { display: grid; gap: 7px; }
+.memory-ai-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 14px; background: var(--card-2); border: 1px solid var(--line); }
+.memory-ai-row b { font-size: 13px; } .memory-ai-row small { display: block; margin-top: 2px; color: var(--text-2); font-size: 11.5px; line-height: 1.55; }
+@media (max-width: 720px) { .memory-ai-row { flex-direction: column; align-items: flex-start; } }

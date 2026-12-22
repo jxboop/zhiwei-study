@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.10.0';
+  const APP_VERSION = '1.11.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -33,6 +33,7 @@
     threadLimits: new Map(),
     preserveScroll: null,
     reviewSession: null,
+    aiAnalysis: {},
   };
 
   let activeStream = null;
@@ -2249,8 +2250,14 @@
     const dueHtml = dueConcepts.length ? '<div class="memory-due-list">' + dueConcepts.map((c) => '<div class="memory-due-row"><div><b>' + esc(M.conceptLabel(c.conceptId)) + '</b><small>' + esc(c.evaluation.reviewReason) + ' · 上次独立验证 ' + esc(formatShortDate(c.lastVerifiedAt)) + ' · 前置：' + esc((c.prerequisites || []).map(M.conceptLabel).join('、') || '无') + '（重新验证只进入学习对话，不会直接改掌握状态）</small></div><button type="button" class="btn tiny primary" data-action="revalidate-concept" data-id="' + esc(c.conceptId) + '">重新验证</button></div>').join('') + '</div>' : '';
     const patternHtml = patterns.length ? '<div class="memory-patterns">' + patterns.map((m) => '<div class="memory-pattern"><b>' + esc(m.label) + '</b><span>' + m.count + ' 次证据</span><small>涉及：' + esc(m.conceptIds.map(M.conceptLabel).join('、') || '未关联知识点') + '</small></div>').join('') + '</div>' : '<div class="memory-empty small">暂无重复错因模式（需要至少出现在复习记录中并选择错因）。</div>';
     const eventHtml = events.length ? '<ul class="memory-events">' + events.map((e) => '<li><code>' + esc(e.sourceKey) + '</code><span>复习结果：' + esc(e.observation.result === 'good' && !e.observation.hintUsed ? '独立做对' : (e.observation.result === 'hard' || e.observation.hintUsed ? '提示/解析后会' : '不会')) + ' · 知识点：' + esc(e.conceptIds.map(M.conceptLabel).join('、')) + ' · ' + esc(formatShortDate(e.occurredAt)) + '</span></li>').join('') + '</ul>' : '<div class="memory-empty small">还没有学习事件。事件由复习日志确定性生成，带 sourceKey 幂等，不会重复计入。</div>';
-    const candHtml = candidates.length ? '<div class="memory-candidates">' + candidates.map((e) => '<div class="memory-candidate"><div><b>' + esc(e.type === 'goal_declared' ? '可能的学习目标' : '可能的学习困难') + ' · ' + esc(e.conceptIds.map(M.conceptLabel).join('、')) + '</b><p>' + esc(e.observation.note || '') + '</p><small>来源：对话消息 ' + esc(e.source && e.source.messageId || '') + ' · 需你确认后才会生效</small></div><div class="memory-candidate-actions"><button type="button" class="btn tiny soft" data-action="memory-candidate" data-id="' + esc(e.id) + '" data-decision="confirm">确认</button><button type="button" class="btn tiny ghost" data-action="memory-candidate" data-id="' + esc(e.id) + '" data-decision="delete">忽略并删除</button></div></div>').join('') + '</div>' : '<div class="memory-empty small">暂无候选记忆。点击「分析历史对话」可从所有旧对话的标题/用户自述中确定性提取学习经历和候选困难/目标；不会调用模型，也不会把 AI 的回答当作证据。</div>';
+    const candHtml = candidates.length ? '<div class="memory-candidates">' + candidates.map((e) => {
+      const kind = e.type === 'goal_declared' ? '可能的学习目标' : (e.type === 'preference_stated' ? '可能的学习偏好' : '可能的学习困难');
+      const srcConv = e.source && e.source.convId;
+      return '<div class="memory-candidate"><div><b>' + (e.provenance === 'ai' ? '<span class="memory-ai-tag">AI 提取</span>' : '<span class="memory-rule-tag">本地规则</span>') + esc(kind) + (e.conceptIds && e.conceptIds.length ? ' · ' + esc(e.conceptIds.map(M.conceptLabel).join('、')) : '') + '</b><p>' + esc(e.observation.note || e.value || '') + '</p>' + (e.evidence ? '<small>证据原文：「' + esc(e.evidence) + '」' + (e.confidence ? ' · 置信度 ' + e.confidence : '') + '</small>' : '') + '<small>来源：对话消息 ' + esc(e.source && e.source.messageId || '') + (srcConv ? ' <button type="button" class="link-btn memory-source-link" data-action="open-source-conv" data-conv-id="' + esc(srcConv) + '">查看来源对话</button>' : '') + ' · 需你确认后才会生效</small></div><div class="memory-candidate-actions"><button type="button" class="btn tiny soft" data-action="memory-candidate" data-id="' + esc(e.id) + '" data-decision="confirm">确认</button><button type="button" class="btn tiny ghost" data-action="memory-candidate" data-id="' + esc(e.id) + '" data-decision="delete">忽略并删除</button></div></div>';
+    }).join('') + '</div>' : '<div class="memory-empty small">暂无候选记忆。可先用「分析历史对话（本地）」确定性提取，或对某个对话手动点「AI 深度分析」理解隐含困难/目标/偏好（AI 只提议，必须你确认）。</div>';
     const epHtml = episodes.length ? '<div class="memory-episodes">' + episodes.slice(0, 12).map((e) => '<div class="memory-episode"><b>' + esc(e.summary) + '</b><small>来源对话：' + esc(e.source && e.source.convId || '') + ' · 更新 ' + esc(formatShortDate(e.updatedAt || e.createdAt)) + ' · 仅作低置信经历线索</small></div>').join('') + '</div>' : '<div class="memory-empty small">还没有学习经历。启用记忆后点击「分析历史对话」，可以逐步处理所有已有对话；来源未变化的对话不会重复分析。</div>';
+    const aiConvs = (D.conversations || []).filter((c) => (c.messages || []).some((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error && String(m.content || '').trim())).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 10);
+    const aiHtml = aiConvs.length ? '<div class="memory-ai-list">' + aiConvs.map((c) => { const st = state.aiAnalysis[c.id]; const running = st && st.status === 'running'; return '<div class="memory-ai-row"><div><b>' + esc(c.title || '未命名对话') + '</b><small>' + (st ? esc(st.message || st.status) : '手动触发 · 仅发送该对话必要文字，不发送图片/附件/记忆档案') + '</small></div><button type="button" class="btn tiny ' + (st && st.status === 'error' ? 'soft' : 'ghost') + '" data-action="ai-analyze-conversation" data-conv-id="' + esc(c.id) + '"' + (running || !enabled ? ' disabled' : '') + '>' + (running ? '分析中…' : (st && st.status === 'error' ? '失败，重试' : 'AI 深度分析')) + '</button></div>'; }).join('') + '</div>' : '<div class="memory-empty small">还没有可分析的对话。</div>';
     main.innerHTML = '<div class="notes-page"><div class="notes-wrap memory-page">' +
       '<section class="notes-hero"><div class="notes-hero-copy"><span class="kicker">LEARNING MEMORY · 以学习者为中心</span><h2>知微<em>如何理解你。</em></h2><p>这不是聊天记录，而是从所有对话与复习证据中积累的学习档案。它只用于调整教学背景：当前题原文与本轮要求永远优先；不由模型直接修改你的画像。默认关闭，开启后才向模型发送相关背景。</p></div>' +
       '<div class="notes-stats"><div class="note-stat"><span>记忆状态</span><b>' + (enabled ? '已开启' : '已关闭') + '</b></div><div class="note-stat"><span>学习事件</span><b>' + (D.memory.events || []).length + '</b></div><div class="note-stat"><span>知识点</span><b>' + concepts.length + '</b></div><div class="note-stat"><span>待重新验证</span><b>' + dueConcepts.length + '</b></div></div></section>' +
@@ -2262,6 +2269,7 @@
       '<section class="memory-section"><h3>错因模式（来自复习日志，不由模型猜测）</h3>' + patternHtml + '</section>' +
       '<section class="memory-section"><h3>候选记忆（需你确认 · ' + candidates.length + ' 条）</h3>' + candHtml + '</section>' +
       '<section class="memory-section"><h3>学习经历 · 来自所有对话的本地索引（' + episodes.length + ' 段）</h3>' + epHtml + '</section>' +
+      '<section class="memory-section"><h3>AI 深度分析（手动逐对话 · 默认不自动扫描）</h3><p class="review-footnote" style="margin-top:0">首次使用会先说明发送范围并征求同意；仅调用电脑端 /api/memory/extract，不发送图片、附件或完整记忆档案，服务端不持久化原文。AI 只产生候选，确认前不影响教学；无效/低置信/隐私/伪造来源的结果会被丢弃。</p>' + aiHtml + '</section>' +
       '<section class="memory-section"><h3>最近学习事件（幂等 sourceKey）</h3>' + eventHtml + '</section>' +
       '<p class="review-footnote">隐私：所有对话、错题、学习事件与记忆只保存在本机 IndexedDB，随 JSON 备份导出；开启后只把与当前问题相关的目标/偏好/证据摘要注入当前对话上下文，不把所有聊天记录上传。关闭记忆后下一轮不再发送（当前正在发送的请求不受影响）。清空会移除学习档案与记忆事件，但对话、错题和复习记录保持不变；重新分析可再次生成。</p>' +
       '</div></div>';
@@ -2285,6 +2293,31 @@
     const ta = $('#composer');
     if (ta) { ta.value = '请针对「' + label + '」先出 1 道题，先不要给答案；等我独立完成后再核对，不要直接修改掌握状态。'; ta.dispatchEvent(new Event('input', { bubbles: true })); ta.focus(); }
     showToast('已打开新的学习对话，可编辑后发送重新验证请求（不会直接修改掌握状态）。');
+  }
+  async function analyzeConversationWithAI(convId) {
+    if (!window.ZWMemory) return;
+    if (!D.settings.memoryEnabled) { showToast('请先启用跨对话记忆，再使用 AI 深度分析。', 'info'); return; }
+    const conv = (D.conversations || []).find((c) => c.id === convId); if (!conv) return;
+    if (state.aiAnalysis[convId] && state.aiAnalysis[convId].status === 'running') return;
+    if (!D.settings.memoryAiConsent) {
+      confirmDialog({ title: '允许 AI 深度分析这个对话？', message: '将仅发送该对话最近最多 30 条、12000 字符内的必要文字（不含图片、附件、其他对话或完整记忆档案）到电脑端配置的模型，提取候选学习困难/目标/偏好。服务端不保存这次请求原文；结果只是候选，必须你确认后才生效。', confirmLabel: '同意并分析', onConfirm: () => { D.settings.memoryAiConsent = true; persistSoon(); closeModal(); analyzeConversationWithAI(convId); } });
+      return;
+    }
+    let msgs = (conv.messages || []).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error && String(m.content || '').trim()).map((m) => ({ id: m.id, role: m.role, text: String(m.content || '').trim() }));
+    if (msgs.length > 30) msgs = msgs.slice(-30);
+    let total = msgs.reduce((n, m) => n + m.text.length, 0); while (msgs.length && total > 11800) { total -= msgs.shift().text.length; }
+    if (!msgs.some((m) => m.role === 'user')) { showToast('这个对话没有可分析的用户文字消息。', 'info'); return; }
+    state.aiAnalysis[convId] = { status: 'running', message: '正在分析中…（可离开页面，结果回来后会提示）' }; renderLearningPage();
+    try {
+      const res = await timedFetch(apiUrl('memory/extract'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversationId: convId, messages: msgs }) }, 120000, null);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok) throw new Error((data && data.error && data.error.message) || ('分析失败（HTTP ' + res.status + '）'));
+      const r = window.ZWMemory.ingestAiCandidates(D, convId, data.candidates || []); persistSoon();
+      state.aiAnalysis[convId] = { status: r.added ? 'done' : 'empty', message: r.added ? ('发现 ' + r.added + ' 条候选，等待你确认' + (r.dupes ? '，' + r.dupes + ' 条重复已忽略' : '')) : (r.dupes ? '没有新候选（' + r.dupes + ' 条已存在）' : (r.suppressed ? '没有新候选（已屏蔽的不会复活）' : 'AI 没有发现可靠的候选记忆')) };
+      renderLearningPage(); showToast(state.aiAnalysis[convId].message);
+    } catch (err) {
+      state.aiAnalysis[convId] = { status: 'error', message: '分析失败：' + ((err && err.message) || '网络错误') + '；可点击重试' }; renderLearningPage(); showToast(state.aiAnalysis[convId].message, 'error');
+    }
   }
 
   /* ---------------- 闭卷再战：错题主动回忆与间隔复习（v1.3.0，GPT 产品建议 P0） ---------------- */
@@ -3306,6 +3339,8 @@
         break;
       }
       case 'revalidate-concept': startRevalidation(btn.dataset.id || ''); break;
+      case 'ai-analyze-conversation': analyzeConversationWithAI(btn.dataset.convId || ''); break;
+      case 'open-source-conv': { const c = (D.conversations || []).find((x) => x.id === btn.dataset.convId); if (c) switchConversation(c.id); break; }
       case 'clear-learning-memory': {
         if (!window.ZWMemory) break;
         confirmDialog({ title: '清空学习记忆？', message: '会删除学习目标、偏好、学习事件和知识点状态，并关闭跨对话记忆。对话、错题和复习记录保持不变。', confirmLabel: '清空并关闭', danger: true, onConfirm: () => { window.ZWMemory.clearMemory(D); persistSoon(); renderAll(); showToast('已清空学习记忆并暂停发送；对话、错题和复习记录不变。'); } });
@@ -3596,7 +3631,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222k', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222l', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
