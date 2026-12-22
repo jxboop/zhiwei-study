@@ -17,7 +17,7 @@
   <link rel="icon" href="./icons/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <link rel="stylesheet" href="./vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="./css/app.css?v=20261222c">
+  <link rel="stylesheet" href="./css/app.css?v=20261222d">
 </head>
 <body>
   <a class="skip-link" href="#mainContent">跳到主要内容</a>
@@ -64,6 +64,11 @@
           <span class="side-copy"><b>错题本</b><small>收下来，过几天再做</small></span>
           <span class="nav-badge" id="notesBadge" hidden>0</span>
         </button>
+        <button type="button" class="side-link" id="navReview" data-action="page" data-page="review">
+          <span class="side-icon"><span data-icon="refresh"></span></span>
+          <span class="side-copy"><b>闭卷再战</b><small>隐藏答案 · 主动回忆</small></span>
+          <span class="nav-badge" id="reviewBadge" hidden>0</span>
+        </button>
       </nav>
 
       <div class="history-block">
@@ -88,7 +93,7 @@
           </span>
           <span class="model-gear" data-icon="sliders"></span>
         </button>
-        <p class="privacy-note"><span data-icon="lock"></span>本地保存 · 密钥不进入浏览器</p>
+        <p class="privacy-note" id="privacyNote"><span data-icon="lock"></span><span id="privacyNoteText">本地保存 · 密钥只在电脑端</span></p>
       </div>
     </aside>
 
@@ -141,10 +146,10 @@
   <script src="./vendor/marked.umd.js"></script>
   <script src="./vendor/purify.min.js"></script>
   <script src="./vendor/katex/katex.min.js"></script>
-  <script src="./js/icons.js?v=20261222c"></script>
-  <script src="./js/store.js?v=20261222c"></script>
-  <script src="./js/markdown.js?v=20261222c"></script>
-  <script src="./js/client-ai.js?v=20261222c"></script>
-  <script src="./js/app.js?v=20261222c"></script>
+  <script src="./js/icons.js?v=20261222d"></script>
+  <script src="./js/store.js?v=20261222d"></script>
+  <script src="./js/markdown.js?v=20261222d"></script>
+  <script src="./js/client-ai.js?v=20261222d"></script>
+  <script src="./js/app.js?v=20261222d"></script>
 </body>
 </html>

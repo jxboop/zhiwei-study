@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.2.0';
+  const APP_VERSION = '1.3.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -32,6 +32,7 @@
     uploadIdCache: new Map(),
     threadLimits: new Map(),
     preserveScroll: null,
+    reviewSession: null,
   };
 
   let activeStream = null;
@@ -322,6 +323,15 @@
     if (dot) dot.dataset.dot = st.dot;
     const card = $('#modelCard');
     if (card) card.dataset.dot = st.dot;
+    const privacy = privacyLabels();
+    const pn = $('#privacyNoteText');
+    if (pn) pn.textContent = privacy.note;
+  }
+  function privacyLabels() {
+    const b = state.backend;
+    if (b && b.name === 'client') return { note: '本机保存 · 密钥只存当前浏览器', short: '密钥只存本机浏览器' };
+    if (b && (b.name === 'cloud' || (b.config && b.config.keySource === 'cloud'))) return { note: '对话存在本机 · 密钥只在云端加密变量', short: '密钥在云端加密变量' };
+    return { note: '本地保存 · 密钥只在电脑端', short: '密钥只在电脑端' };
   }
   function preflightError() {
     if (!state.backend) return '无法连接本地服务，请确认知微正在运行后刷新页面。';
@@ -369,16 +379,17 @@
     const conv = getActiveConv();
     const stats = getStats();
     const onNotes = state.page === 'notes';
+    const onReview = state.page === 'review';
     const solveBtn = $('#modeSolve');
     const chatBtn = $('#modeChat');
-    if (solveBtn) solveBtn.classList.toggle('active', !onNotes && conv && conv.mode === 'solve');
-    if (chatBtn) chatBtn.classList.toggle('active', !onNotes && conv && conv.mode === 'chat');
+    if (solveBtn) solveBtn.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'solve');
+    if (chatBtn) chatBtn.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'chat');
     const titleEl = $('#topTitle');
     const kickEl = $('#topKicker');
-    if (titleEl) titleEl.textContent = onNotes ? '错题本' : (conv && conv.messages.length ? conv.title : '新对话');
-    if (kickEl) kickEl.textContent = onNotes ? 'REVIEW · 错题回顾' : (conv ? modeLabel(conv.mode) + '模式 · ' + (stats.todayCount ? '今日已学 ' + stats.todayCount + ' 轮' : '随时开始') : '数学学习助手');
+    if (titleEl) titleEl.textContent = onReview ? '闭卷再战' : (onNotes ? '错题本' : (conv && conv.messages.length ? conv.title : '新对话'));
+    if (kickEl) kickEl.textContent = onReview ? 'RECALL · 先自己想，再看答案' : (onNotes ? 'REVIEW · 错题回顾' : (conv ? modeLabel(conv.mode) + '模式 · ' + (stats.todayCount ? '今日已学 ' + stats.todayCount + ' 轮' : '随时开始') : '数学学习助手'));
     const exportBtn = $('#exportBtn');
-    if (exportBtn) exportBtn.hidden = onNotes || !conv || !conv.messages.some((m) => m.role === 'assistant' && m.content && !m.error);
+    if (exportBtn) exportBtn.hidden = onNotes || onReview || !conv || !conv.messages.some((m) => m.role === 'assistant' && m.content && !m.error);
     const notesBtn = $('#notesBtn');
     if (notesBtn) notesBtn.classList.toggle('active', onNotes);
     updateThemeIcon();
@@ -386,10 +397,12 @@
   function renderSidebar() {
     const conv = getActiveConv();
     const onNotes = state.page === 'notes';
-    const ns = $('#navSolve'), nc = $('#navChat'), nn = $('#navNotes');
-    if (ns) ns.classList.toggle('active', !onNotes && conv && conv.mode === 'solve');
-    if (nc) nc.classList.toggle('active', !onNotes && conv && conv.mode === 'chat');
+    const onReview = state.page === 'review';
+    const ns = $('#navSolve'), nc = $('#navChat'), nn = $('#navNotes'), nr = $('#navReview');
+    if (ns) ns.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'solve');
+    if (nc) nc.classList.toggle('active', !onNotes && !onReview && conv && conv.mode === 'chat');
     if (nn) nn.classList.toggle('active', onNotes);
+    if (nr) nr.classList.toggle('active', onReview);
     const due = D.notes.filter((n) => !n.mastered).length;
     const badge = $('#notesBadge');
     if (badge) {
@@ -397,6 +410,13 @@
       badge.textContent = due > 0 ? String(due) : '✓';
       badge.title = due > 0 ? '待复习 ' + due + ' 道' : '全部已掌握';
       badge.classList.toggle('all-done', due === 0 && D.notes.length > 0);
+    }
+    const reviewDue = dueReviewCount();
+    const rbadge = $('#reviewBadge');
+    if (rbadge) {
+      rbadge.hidden = reviewDue === 0;
+      rbadge.textContent = String(reviewDue);
+      rbadge.title = '今日到期 ' + reviewDue + ' 道';
     }
     renderWeekPulse();
     updateModelUI();
@@ -483,6 +503,7 @@
   }
   function renderMain() {
     if (state.page === 'notes') renderNotesPage();
+    else if (state.page === 'review') renderReviewPage();
     else renderChatPage();
   }
   function focusComposer() {
@@ -532,11 +553,13 @@
   }
   function openPage(page) {
     closeSidebar();
-    state.page = page === 'notes' ? 'notes' : 'chat';
+    state.page = page === 'notes' ? 'notes' : (page === 'review' ? 'review' : 'chat');
     state.notesFilter = state.notesFilter || 'all';
     renderAll();
     const np = $('.notes-page');
     if (np) np.scrollTop = 0;
+    const rp = $('.review-page');
+    if (rp) rp.scrollTop = 0;
   }
   function switchConversation(id) {
     const conv = getConv(id);
@@ -704,7 +727,7 @@
       '</div></div>' +
       '<div class="symbol-palette" id="symbolPalette"' + (state.symbolsOpen ? '' : ' hidden') + '><span class="symbol-tip">点一下插入 LaTeX：</span>' + symbolPaletteHtml() + '</div>' +
       '</div>' +
-      '<div class="composer-foot"><span>' + (activeStream ? '正在生成，可随时停止' : '回答由 AI 生成，重要结论请自行验算') + '</span><span class="composer-secure">' + I('lock') + '密钥只在本机</span></div>';
+      '<div class="composer-foot"><span>' + (activeStream ? '正在生成，可随时停止' : '回答由 AI 生成，重要结论请自行验算') + '</span><span class="composer-secure">' + I('lock') + privacyLabels().short + '</span></div>';
   }
   function autosize(ta) {
     if (!ta) return;
@@ -1975,6 +1998,223 @@
   }
 
   /* ---------------- 错题本 ---------------- */
+  /* ---------------- 闭卷再战：错题主动回忆与间隔复习（v1.3.0，GPT 产品建议 P0） ---------------- */
+  const REVIEW_LADDER_DAYS = [1, 3, 7, 14, 30];
+  const REVIEW_RESULT_LABEL = { again: '不会', hard: '提示/解析后会', good: '独立做对' };
+  function ensureReviewData() {
+    if (!Array.isArray(D.reviews)) D.reviews = [];
+    if (!Array.isArray(D.reviewLogs)) D.reviewLogs = [];
+  }
+  function findReview(questionId) {
+    ensureReviewData();
+    return D.reviews.find((r) => r.questionId === questionId) || null;
+  }
+  function dueReviewCount(now = Date.now()) {
+    ensureReviewData();
+    return D.reviews.filter((r) => r.dueAt <= now && D.notes.some((n) => n.id === r.questionId && !n.mastered)).length;
+  }
+  function reviewQueue() {
+    ensureReviewData();
+    const now = Date.now();
+    return D.reviews.filter((r) => r.dueAt <= now && D.notes.some((n) => n.id === r.questionId && !n.mastered))
+      .sort((a, b) => (a.dueAt - b.dueAt) || (b.lapses - a.lapses));
+  }
+  function formatReviewDue(ts, now = Date.now()) {
+    const diff = Number(ts) - now;
+    if (!Number.isFinite(diff) || diff <= 0) return '现在到期';
+    if (diff < 60 * 60 * 1000) return Math.max(1, Math.ceil(diff / 60000)) + ' 分钟后';
+    if (diff < 24 * 60 * 60 * 1000) return Math.ceil(diff / 3600000) + ' 小时后';
+    return Math.ceil(diff / 86400000) + ' 天后';
+  }
+  function addToReview(noteId, dueAt) {
+    ensureReviewData();
+    const note = D.notes.find((n) => n.id === noteId);
+    if (!note) return null;
+    let r = findReview(noteId);
+    if (!r) {
+      r = { id: uid('rev'), questionId: noteId, stage: 0, dueAt: dueAt != null ? dueAt : Date.now(), lastReviewedAt: 0, lapses: 0, createdAt: Date.now() };
+      D.reviews.push(r);
+      persistSoon();
+      renderSidebar();
+      if (state.page === 'notes') renderNotesList();
+    } else if (dueAt != null) {
+      r.dueAt = dueAt; persistSoon();
+    }
+    return r;
+  }
+  function scheduleReviewResult(questionId, result, meta = {}) {
+    ensureReviewData();
+    const now = Date.now();
+    let r = findReview(questionId);
+    if (!r) r = addToReview(questionId, now) || { id: uid('rev'), questionId, stage: 0, dueAt: now, lastReviewedAt: 0, lapses: 0, createdAt: now };
+    if (!D.reviews.includes(r)) D.reviews.push(r);
+    const oldStage = Number(r.stage) || 0;
+    if (result === 'again') {
+      r.stage = 0; r.lapses = (Number(r.lapses) || 0) + 1; r.dueAt = now + 10 * 60 * 1000; // 10 分钟后再来
+    } else if (result === 'hard') {
+      r.dueAt = now + 1 * 86400000; // 明天再见
+      r.stage = Math.min(5, Math.max(0, oldStage));
+    } else {
+      r.stage = Math.min(5, oldStage + 1);
+      r.dueAt = now + (REVIEW_LADDER_DAYS[r.stage - 1] || 30) * 86400000;
+    }
+    r.lastReviewedAt = now;
+    D.reviewLogs.push({
+      id: uid('rlog'), questionId, at: now, result: ['again', 'hard', 'good'].includes(result) ? result : 'again',
+      hintUsed: Boolean(meta.hintUsed), durationMs: Math.max(0, now - (Number(meta.startedAt) || now)),
+    });
+    if (D.reviewLogs.length > 5000) D.reviewLogs = D.reviewLogs.slice(-5000);
+    persistSoon();
+    return { review: r, nextDue: r.dueAt, stage: r.stage };
+  }
+  function reviewOverviewStats() {
+    ensureReviewData();
+    const today = startOfDay(Date.now());
+    const logs = D.reviewLogs.filter((l) => l.at >= today);
+    const good = logs.filter((l) => l.result === 'good').length;
+    const active = D.reviews.filter((r) => D.notes.some((n) => n.id === r.questionId && !n.mastered));
+    const upcoming = active.filter((r) => r.dueAt > Date.now()).sort((a, b) => a.dueAt - b.dueAt)[0] || null;
+    return {
+      due: dueReviewCount(), activeCards: active.length, todayCount: logs.length, goodToday: good,
+      accuracy: logs.length ? Math.round((good / logs.length) * 100) + '%' : '—',
+      upcoming,
+    };
+  }
+  function startReviewSession(ids) {
+    ensureReviewData();
+    let queue = Array.isArray(ids) ? ids.filter((id) => { const n = D.notes.find((x) => x.id === id); return n && !n.mastered; }) : reviewQueue().map((r) => r.questionId);
+    queue = [...new Set(queue)];
+    if (!queue.length) { showToast('今天没有到期的复习题。可以先把未掌握的错题加入复习。'); return false; }
+    state.reviewSession = { ids: queue, idx: 0, showAnswer: false, hintUsed: false, startedAt: Date.now(), results: [] };
+    state.page = 'review';
+    closeSidebar();
+    renderAll();
+    return true;
+  }
+  function reviewNoteNow(noteId) {
+    const note = D.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    if (note.mastered) { showToast('这道题已标记为掌握，先在错题本里「标回待复习」再闭卷考自己。'); return; }
+    const r = addToReview(noteId, Date.now());
+    if (!r) return;
+    closeModal();
+    if (!startReviewSession([noteId])) { renderAll(); }
+  }
+  function reviewQuestionPaper(note) {
+    const imgs = note.images && note.images.length
+      ? '<div class="review-images">' + note.images.map((img, idx) => '<button type="button" data-action="review-image" data-note-id="' + esc(note.id) + '" data-index="' + idx + '" aria-label="放大题目图片"><img src="' + esc(img.dataUrl) + '" alt="' + esc(img.name || '题目图片') + '"></button>').join('') + '</div>'
+      : '';
+    return '<section class="review-paper"><div class="review-paper-label"><span>' + I('pen') + '题目 · 先自己在纸上做</span></div>' + imgs +
+      '<div class="review-question markdown">' + (note.question ? MD.renderMarkdown(note.question) : '<p class="muted">（图片题，请直接看上方题目图片）</p>') + '</div></section>';
+  }
+  function renderReviewSession(session) {
+    // 跳过已删除或已手动标为掌握的卡片
+    while (session.idx < session.ids.length) {
+      const n = D.notes.find((x) => x.id === session.ids[session.idx]);
+      if (!n || n.mastered) session.idx++; else break;
+    }
+    if (session.idx >= session.ids.length) return renderReviewDone(session);
+    const note = D.notes.find((x) => x.id === session.ids[session.idx]);
+    const card = findReview(note.id);
+    const pct = Math.round((session.idx / session.ids.length) * 100);
+    const head = '<div class="review-progress"><div class="review-progress-top"><button type="button" class="link-btn" data-action="review-exit">' + I('left') + '暂时离开</button><span>第 <b>' + (session.idx + 1) + '</b> / ' + session.ids.length + ' 题</span></div><div class="review-bar"><i style="width:' + pct + '%"></i></div></div>';
+    const meta = '<div class="review-card-head"><span class="note-chip">闭卷再战</span><span class="review-title">' + esc(note.title) + '</span>' + (card ? '<span class="note-date">' + (card.lastReviewedAt ? '上次复习 ' + formatShortDate(card.lastReviewedAt) : '首次复习') + (card.lapses ? ' · 曾忘 ' + card.lapses + ' 次' : '') + '</span>' : '') + '</div>';
+    let body;
+    if (!session.showAnswer) {
+      const hint = session.hintUsed
+        ? '<div class="review-hint">' + I('bulb') + '<div><b>只给方向，不剧透答案：</b>先把已知条件和所求目标逐条写出来；想想它属于哪一章、对应哪个定义或定理，再尝试写出第一步。</div></div>'
+        : '';
+      body = reviewQuestionPaper(note) + hint +
+        '<div class="review-actions"><button type="button" class="btn soft" data-action="review-hint">' + I('bulb') + '需要一点提示</button>' +
+        '<button type="button" class="btn primary" data-action="review-reveal">我写完了，对照答案 ' + I('arrowRight') + '</button></div>' +
+        '<p class="review-reminder">先独立动笔，哪怕只写出第一步，也比直接看解析记得牢。</p>';
+    } else {
+      body = reviewQuestionPaper(note) +
+        '<section class="review-answer"><h3>' + I('book') + ' 对照解析</h3><div class="markdown">' + MD.renderMarkdown(note.answer) + '</div></section>' +
+        '<div class="review-rate"><h3>诚实评价这一步</h3><p>不是评价自己聪明不聪明，只是决定下次什么时候再见到它。</p><div class="review-rate-grid">' +
+        '<button type="button" class="review-rate-btn again" data-action="review-rate" data-result="again"><b>' + I('refresh') + '还是不会</b><small>10 分钟后再来，重新打基础</small></button>' +
+        '<button type="button" class="review-rate-btn hard" data-action="review-rate" data-result="hard"><b>' + I('bulb') + '提示/解析后会</b><small>明天再独立做一遍</small></button>' +
+        '<button type="button" class="review-rate-btn good" data-action="review-rate" data-result="good"><b>' + I('check') + '独立做对</b><small>下次按 ' + (REVIEW_LADDER_DAYS[Math.min(4, Number(card && card.stage) || 0)] || 30) + ' 天后复习</small></button>' +
+        '</div></div>';
+    }
+    return '<div class="review-page"><div class="review-wrap">' + head + '<article class="review-card">' + meta + body + '</article></div></div>';
+  }
+  function renderReviewDone(session) {
+    const counts = { again: 0, hard: 0, good: 0 };
+    for (const r of session.results || []) counts[r.result] = (counts[r.result] || 0) + 1;
+    const rows = (session.results || []).map((r) => '<li><span>' + esc(r.title) + '</span><em class="rate-' + r.result + '">' + REVIEW_RESULT_LABEL[r.result] + '</em></li>').join('');
+    const dueAfter = dueReviewCount();
+    return '<div class="review-page"><div class="review-wrap"><article class="review-card review-done">' +
+      '<div class="review-done-mark">' + I('check') + '</div><h2>这一轮，闭卷完成。</h2><p>结果已经记下，下一次复习时间也已排好。做错的题不用沮丧——现在暴露出来，比考场上才发现好。</p>' +
+      '<div class="review-result-chips"><span class="good">独立做对 ' + counts.good + '</span><span class="hard">提示/解析后会 ' + counts.hard + '</span><span class="again">不会 ' + counts.again + '</span></div>' +
+      (rows ? '<ul class="review-result-list">' + rows + '</ul>' : '') +
+      '<div class="review-actions"><button type="button" class="btn primary" data-action="review-exit">' + I('left') + '返回复习首页</button>' +
+      (dueAfter > 0 ? '<button type="button" class="btn soft" data-action="start-review">还有 ' + dueAfter + ' 道到期，继续再战</button>' : '') +
+      '<button type="button" class="btn ghost" data-action="page" data-page="notes">' + I('bookmark') + '去错题本看看</button></div></article></div></div>';
+  }
+  function renderReviewOverview() {
+    ensureReviewData();
+    const st = reviewOverviewStats();
+    const dueCards = reviewQueue();
+    const notEnrolled = D.notes.filter((n) => !n.mastered && !findReview(n.id)).length;
+    const dueList = dueCards.length
+      ? '<div class="review-due-list"><div class="review-due-head"><h3>今日到期</h3><span>' + dueCards.length + ' 道</span></div>' + dueCards.slice(0, 8).map((r) => {
+        const n = D.notes.find((x) => x.id === r.questionId);
+        if (!n) return '';
+        const overdue = r.dueAt < startOfDay(Date.now());
+        return '<button type="button" class="review-due-row" data-action="review-note-now" data-id="' + esc(n.id) + '"><span class="review-due-icon">' + I('refresh') + '</span><span class="review-due-copy"><b>' + esc(n.title) + '</b><small>' + (overdue ? '已逾期 · ' : '') + '到期 ' + formatReviewDue(r.dueAt) + (r.lapses ? ' · 曾忘 ' + r.lapses + ' 次' : '') + '</small></span><span class="review-due-go">开始 ' + I('arrowRight') + '</span></button>';
+      }).join('') + '</div>'
+      : '';
+    const empty = !D.notes.length
+      ? '<div class="review-empty"><div class="review-empty-art">' + I('refresh') + '</div><h3>先收下一两道值得再做的题</h3><p>在讲题回答下方点「错题本」，它就会出现在这里；到期后我们隐藏答案，陪你闭卷再做一遍。</p><button type="button" class="btn primary" data-action="go-solve">' + I('pen') + '去讲一道题</button></div>'
+      : (st.due === 0 && !dueList ? '<div class="review-empty small"><div class="review-empty-art">' + I('check') + '</div><h3>今天没有到期的题</h3><p>' + (st.upcoming ? '下一道将在 <b>' + formatReviewDue(st.upcoming.dueAt) + '</b> 到期。现在可以复习错题本，或让知微讲一道新题。' : (notEnrolled > 0 ? '还有 ' + notEnrolled + ' 道未掌握的错题没有加入复习，点上面的按钮即可安排。' : '把错题加入复习后，到期时这里会提醒你闭卷重做。')) + '</p></div>' : '');
+    return '<div class="review-page"><div class="review-wrap">' +
+      '<section class="notes-hero review-hero"><div class="notes-hero-copy"><span class="kicker">ACTIVE RECALL · 主动回忆</span><h2>先闭卷做一遍，<em>再把答案交给知微。</em></h2><p>看懂答案不等于会做。到期了就先在纸上独立完成，再对照解析，按真实情况安排下一次复习——这是把「看懂」变成「做对」的关键一步。</p></div>' +
+      '<div class="notes-stats"><div class="note-stat"><span>今日到期</span><b id="reviewDueStat">' + st.due + '</b></div><div class="note-stat"><span>在复习计划</span><b>' + st.activeCards + '</b></div><div class="note-stat"><span>今日已复习</span><b>' + st.todayCount + '</b></div><div class="note-stat"><span>今日独立做对率</span><b>' + st.accuracy + '</b></div></div></section>' +
+      '<div class="review-toolbar"><button type="button" class="btn primary" data-action="start-review"' + (st.due ? '' : ' disabled') + '>' + I('refresh') + '开始今日再战（' + st.due + ' 题）</button>' +
+      (notEnrolled > 0 ? '<button type="button" class="btn soft" data-action="enroll-notes-review">' + I('plus') + '把 ' + notEnrolled + ' 道未掌握错题加入复习</button>' : '') +
+      '<button type="button" class="btn ghost" data-action="page" data-page="notes">' + I('bookmark') + '打开错题本</button></div>' +
+      empty + dueList +
+      '<p class="review-footnote">间隔规则：不会 → 10 分钟后再来；提示或解析后会 → 明天再做；独立做对 → 按 1、3、7、14、30 天逐步拉长。所有复习记录只保存在本机，并随备份一起导出。</p>' +
+      '</div></div>';
+  }
+  function renderReviewPage() {
+    const main = $('#mainContent');
+    if (!main) return;
+    ensureReviewData();
+    const session = state.reviewSession;
+    main.innerHTML = session ? (session.idx < session.ids.length ? renderReviewSession(session) : renderReviewDone(session)) : renderReviewOverview();
+    MD.enhance(main);
+  }
+  function rateReview(result) {
+    const s = state.reviewSession;
+    if (!s || s.idx >= s.ids.length) return;
+    const questionId = s.ids[s.idx];
+    const note = D.notes.find((n) => n.id === questionId);
+    if (!note) { s.idx++; renderReviewPage(); return; }
+    const info = scheduleReviewResult(questionId, result, { hintUsed: s.hintUsed, startedAt: s.startedAt });
+    s.results.push({ questionId, title: note.title, result });
+    s.idx++;
+    s.showAnswer = false;
+    s.hintUsed = false;
+    s.startedAt = Date.now();
+    persistSoon();
+    renderSidebar();
+    showToast('已记录：' + REVIEW_RESULT_LABEL[result] + ' · ' + formatReviewDue(info.nextDue) + '复习');
+    renderReviewPage();
+  }
+  function enrollAllNotesForReview() {
+    ensureReviewData();
+    let count = 0;
+    for (const n of D.notes) {
+      if (n.mastered || findReview(n.id)) continue;
+      D.reviews.push({ id: uid('rev'), questionId: n.id, stage: 0, dueAt: Date.now(), lastReviewedAt: 0, lapses: 0, createdAt: Date.now() });
+      count++;
+    }
+    if (count) { persistSoon(); showToast('已把 ' + count + ' 道未掌握错题加入闭卷复习'); }
+    renderAll();
+  }
+
   function noteMatches(note, q) {
     if (!q) return true;
     const hay = [note.title, note.question, MD.plainText(note.answer)].join(' ').toLowerCase();
@@ -2010,6 +2250,7 @@
       '<span class="note-read">查看完整解答 ' + I('arrowRight') + '</span>' +
       '</div>' +
       '<div class="note-actions">' +
+      (!n.mastered ? (findReview(n.id) ? '<span class="note-review-status">' + I('refresh') + ' 闭卷复习：' + formatReviewDue(findReview(n.id).dueAt) + '</span>' : '<button type="button" data-action="add-review" data-id="' + esc(n.id) + '">' + I('refresh') + '加入闭卷复习</button>') : '') +
       '<button type="button" data-action="toggle-mastered" data-id="' + esc(n.id) + '">' + I(n.mastered ? 'refresh' : 'check') + (n.mastered ? '标回待复习' : '标为已掌握') + '</button>' +
       '<button type="button" class="danger" data-action="delete-note" data-id="' + esc(n.id) + '" title="删除收藏" aria-label="删除收藏">' + I('trash') + '</button>' +
       '</div></article>';
@@ -2069,7 +2310,8 @@
       '<section class="note-section"><h3>题目</h3><div class="markdown">' + (note.question ? MD.renderMarkdown(note.question) : '<p class="muted">（图片题，请查看上方图片）</p>') + '</div></section>' +
       '<section class="note-section answer"><h3>收藏的解答</h3><div class="markdown">' + MD.renderMarkdown(note.answer) + '</div></section>' +
       '</div>';
-    const footer = '<button type="button" class="btn primary" data-action="practice-note" data-id="' + esc(note.id) + '">' + I('spark') + '出一道变式题</button>' +
+    const footer = (!note.mastered ? '<button type="button" class="btn soft" data-action="review-note-now" data-id="' + esc(note.id) + '">' + I('refresh') + (findReview(note.id) ? '现在闭卷考我' : '加入闭卷复习') + '</button>' : '') +
+      '<button type="button" class="btn primary" data-action="practice-note" data-id="' + esc(note.id) + '">' + I('spark') + '出一道变式题</button>' +
       '<button type="button" class="btn soft" data-action="toggle-note-mastered-modal" data-id="' + esc(note.id) + '">' + I(note.mastered ? 'refresh' : 'check') + (note.mastered ? '标为待复习' : '标为已掌握') + '</button>' +
       '<button type="button" class="btn ghost danger" data-action="delete-note-modal" data-id="' + esc(note.id) + '">' + I('trash') + '删除</button>';
     openModal({ title: note.title, kicker: '错题回顾', body, footer, className: 'modal-wide note-modal', kind: 'note' });
@@ -2123,9 +2365,14 @@
   }
   function deleteNoteConfirmed(id) {
     D.notes = D.notes.filter((n) => n.id !== id);
+    ensureReviewData();
+    D.reviews = D.reviews.filter((r) => r.questionId !== id);
+    D.reviewLogs = D.reviewLogs.filter((l) => l.questionId !== id);
+    if (state.reviewSession) state.reviewSession.ids = state.reviewSession.ids.filter((x) => x !== id);
     persistSoon();
     renderSidebar();
     if (state.page === 'notes') { updateNotesSummary(); renderNotesList(); }
+    else if (state.page === 'review') renderReviewPage();
     showToast('已删除这道收藏');
   }
   function practiceFromNote(id) {
@@ -2635,6 +2882,11 @@
         if (note && note.images) openLightbox(note.images, Number(btn.dataset.index) || 0);
         break;
       }
+      case 'review-image': {
+        const note = D.notes.find((n) => n.id === btn.dataset.noteId);
+        if (note && note.images) openLightbox(note.images, Number(btn.dataset.index) || 0);
+        break;
+      }
       case 'lightbox-thumb': {
         if (state.lightbox) { state.lightbox.index = Number(btn.dataset.index) || 0; renderLightbox(); }
         break;
@@ -2663,6 +2915,17 @@
         break;
       }
       case 'go-solve': requestMode('solve'); break;
+      case 'start-review': startReviewSession(); break;
+      case 'enroll-notes-review': enrollAllNotesForReview(); break;
+      case 'review-note-now': reviewNoteNow(btn.dataset.id); break;
+      case 'add-review': {
+        if (btn.dataset.id) { addToReview(btn.dataset.id); showToast('已加入闭卷复习：到期时隐藏答案，先自己做一遍。'); }
+        break;
+      }
+      case 'review-exit': state.reviewSession = null; renderAll(); break;
+      case 'review-hint': if (state.reviewSession) { state.reviewSession.hintUsed = true; renderReviewPage(); } break;
+      case 'review-reveal': if (state.reviewSession) { state.reviewSession.showAnswer = true; renderReviewPage(); } break;
+      case 'review-rate': rateReview(btn.dataset.result); break;
       case 'set-note-filter': state.notesFilter = btn.dataset.filter || 'all'; updateNotesSummary(); renderNotesList(); break;
       case 'reset-note-filter': state.notesFilter = 'all'; state.notesQuery = ''; { const si = $('#notesSearch'); if (si) si.value = ''; } updateNotesSummary(); renderNotesList(); break;
       case 'open-note': openNoteModal(btn.dataset.id); break;
@@ -2919,7 +3182,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222c', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222d', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };

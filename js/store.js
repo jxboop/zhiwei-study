@@ -16,6 +16,8 @@
       conversations: [],
       activeId: null,
       notes: [],
+      reviews: [],
+      reviewLogs: [],
       settings: { ...DEFAULT_SETTINGS },
       meta: { createdAt: Date.now() },
     };
@@ -143,6 +145,41 @@
         const nn = normalizeNote(n, now);
         if (nn && !seen.has(nn.id)) { seen.add(nn.id); base.notes.push(nn); }
       }
+    }
+    if (Array.isArray(raw.reviews)) {
+      const seen = new Set();
+      for (const r of raw.reviews) {
+        if (!r || typeof r !== 'object') continue;
+        const questionId = String(r.questionId || '');
+        if (!questionId || seen.has(questionId) || !base.notes.some((n) => n.id === questionId)) continue;
+        seen.add(questionId);
+        base.reviews.push({
+          id: String(r.id || uid('rev')),
+          questionId,
+          stage: Math.max(0, Math.min(6, Math.floor(Number(r.stage) || 0))),
+          dueAt: toTime(r.dueAt, now),
+          lastReviewedAt: toTime(r.lastReviewedAt, 0) || 0,
+          lapses: Math.max(0, Math.floor(Number(r.lapses) || 0)),
+          createdAt: toTime(r.createdAt, now),
+        });
+      }
+    }
+    if (Array.isArray(raw.reviewLogs)) {
+      for (const l of raw.reviewLogs) {
+        if (!l || typeof l !== 'object') continue;
+        const questionId = String(l.questionId || '');
+        if (!questionId || !base.notes.some((n) => n.id === questionId)) continue;
+        const result = ['again', 'hard', 'good'].includes(l.result) ? l.result : 'again';
+        base.reviewLogs.push({
+          id: String(l.id || uid('rlog')),
+          questionId,
+          at: toTime(l.at, now),
+          result,
+          hintUsed: Boolean(l.hintUsed),
+          durationMs: Math.max(0, Math.floor(Number(l.durationMs) || 0)),
+        });
+      }
+      base.reviewLogs = base.reviewLogs.slice(-5000);
     }
     base.activeId = base.conversations.some((c) => c.id === raw.activeId) ? raw.activeId : null;
     if (raw.meta && typeof raw.meta === 'object') {
