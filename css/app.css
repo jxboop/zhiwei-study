@@ -155,7 +155,7 @@ html[data-theme="dark"] .blob-two { background: radial-gradient(circle, rgba(190
 /* ---------- 启动遮罩 ---------- */
 .boot {
   position: fixed; inset: 0; z-index: 300; display: grid; place-content: center; justify-items: center; gap: 16px;
-  background: var(--bg); transition: opacity 0.45s ease, visibility 0.45s;
+  background: var(--bg); transition: opacity 0.18s ease, visibility 0.18s;
 }
 .boot.done { opacity: 0; visibility: hidden; pointer-events: none; }
 .boot-mark img { width: 66px; height: 66px; border-radius: 18px; box-shadow: 0 18px 42px -16px rgba(14, 81, 69, 0.62); animation: bootPulse 1.8s ease-in-out infinite; }

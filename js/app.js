@@ -1941,57 +1941,83 @@
 
   /* ---------------- 启动 ---------------- */
   async function init() {
-    try {
-      const savedTheme = localStorage.getItem('zhiwei.theme');
-      if (savedTheme) document.documentElement.dataset.theme = resolvedTheme(savedTheme);
-    } catch (e) { /* ignore */ }
-    try { D = await Store.load(); }
-    catch (e) { D = Store.makeDefaultState(); showToast('读取本地数据失败，本次会以空白状态启动。', 'error'); }
-    // 修复旧版卡住后留下的空回答占位：页面被关闭/连接中断后，不该永远停在「加载中」
+    const hideBoot = () => {
+      const boot = $('#boot');
+      if (!boot || boot.classList.contains('done')) return;
+      boot.classList.add('done');
+      setTimeout(() => { try { boot.remove(); } catch (e) { /* ignore */ } }, 240);
+    };
+    let uiReady = false;
     let recovered = 0;
-    for (const c of (D.conversations || [])) {
-      for (const m of (c.messages || [])) {
-        if (m && m.role === 'assistant' && !m.error && !m.stopped && !m.content && !m.reasoning) {
-          m.error = '上次回答没有完成（连接中断或页面被关闭），请点击「重试」再发一次。';
-          m.errorCode = 'interrupted';
+    try {
+      try {
+        const savedTheme = localStorage.getItem('zhiwei.theme');
+        if (savedTheme) document.documentElement.dataset.theme = resolvedTheme(savedTheme);
+      } catch (e) { /* ignore */ }
+      try { D = await Store.load(); }
+      catch (e) { D = Store.makeDefaultState(); showToast('读取本地数据失败，本次会以空白状态启动。', 'error'); }
+      // 修复旧版卡住后留下的空回答占位：页面被关闭/连接中断后，不该永远停在「加载中」
+      for (const c of (D.conversations || [])) {
+        for (const m of (c.messages || [])) {
+          if (m && m.role === 'assistant' && !m.error && !m.stopped && !m.content && !m.reasoning) {
+            m.error = '上次回答没有完成（连接中断或页面被关闭），请点击「重试」再发一次。';
+            m.errorCode = 'interrupted';
+            recovered++;
+          }
+        }
+        const msgs = c.messages || [];
+        const lastMsg = msgs[msgs.length - 1];
+        if (lastMsg && lastMsg.role === 'user') {
+          msgs.push({
+            id: uid('msg'), role: 'assistant', content: '', createdAt: lastMsg.createdAt + 1,
+            model: 'gpt-6.3-astra', error: '上次回答没有完成（连接中断或页面被关闭），请点击「重试」再发一次。', errorCode: 'interrupted',
+          });
           recovered++;
         }
       }
-      const msgs = c.messages || [];
-      const lastMsg = msgs[msgs.length - 1];
-      if (lastMsg && lastMsg.role === 'user') {
-        msgs.push({
-          id: uid('msg'), role: 'assistant', content: '', createdAt: lastMsg.createdAt + 1,
-          model: 'gpt-6.3-astra', error: '上次回答没有完成（连接中断或页面被关闭），请点击「重试」再发一次。', errorCode: 'interrupted',
-        });
-        recovered++;
+      applyTheme(D.settings.theme, { persist: false });
+      applyReading(D.settings.reading);
+      $$('[data-icon]').forEach((el) => { el.innerHTML = I(el.dataset.icon); });
+      const qp = new URLSearchParams(location.search);
+      const bootMode = qp.get('mode');
+      const bootPage = qp.get('page');
+      if (bootPage === 'notes') state.page = 'notes';
+      if (bootMode === 'solve' || bootMode === 'chat') {
+        D.conversations = D.conversations.filter((c) => c.messages.length > 0);
+        D.activeId = null;
+        D.settings.mode = bootMode;
+        state.page = 'chat';
       }
+      if (qp.has('mode') || qp.has('page')) {
+        try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
+      }
+      pruneOtherEmpties(null);
+      ensureActiveConversation();
+      bindEvents();
+      renderAll();
+      updateThemeButtons();
+      uiReady = true;
+      refreshBackend().then(() => { renderSidebar(); });
+    } catch (e) {
+      try { showToast('启动时遇到一点问题，已跳过部分恢复。', 'error'); } catch (e2) { /* ignore */ }
+      if (!uiReady) {
+        try {
+          if (!D) D = Store.makeDefaultState();
+          ensureActiveConversation();
+          bindEvents();
+          renderAll();
+          uiReady = true;
+        } catch (e3) { /* last resort: at least reveal the page */ }
+      }
+    } finally {
+      hideBoot();
     }
-    if (recovered > 0) { try { await Store.saveNow(D); } catch (e) { /* ignore */ } }
-    applyTheme(D.settings.theme, { persist: false });
-    applyReading(D.settings.reading);
-    $$('[data-icon]').forEach((el) => { el.innerHTML = I(el.dataset.icon); });
-    const qp = new URLSearchParams(location.search);
-    const bootMode = qp.get('mode');
-    const bootPage = qp.get('page');
-    if (bootPage === 'notes') state.page = 'notes';
-    if (bootMode === 'solve' || bootMode === 'chat') {
-      D.conversations = D.conversations.filter((c) => c.messages.length > 0);
-      D.activeId = null;
-      D.settings.mode = bootMode;
-      state.page = 'chat';
+    // 恢复结果的写盘放到界面显示之后的后台空闲时段，绝不阻塞进入界面
+    if (recovered > 0) {
+      const persistRecovery = () => { try { Store.saveNow(D).catch(() => {}); } catch (e) { /* ignore */ } };
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(persistRecovery, { timeout: 2500 });
+      else setTimeout(persistRecovery, 500);
     }
-    if (qp.has('mode') || qp.has('page')) {
-      try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
-    }
-    pruneOtherEmpties(null);
-    ensureActiveConversation();
-    bindEvents();
-    renderAll();
-    updateThemeButtons();
-    refreshBackend().then(() => { renderSidebar(); });
-    const boot = $('#boot');
-    if (boot) { boot.classList.add('done'); setTimeout(() => boot.remove(), 480); }
     if ('serviceWorker' in navigator) {
       const registerSW = () => { navigator.serviceWorker.register('./sw.js').catch(() => { /* offline shell optional */ }); };
       if (document.readyState === 'complete') registerSW();
