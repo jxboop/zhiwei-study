@@ -37,7 +37,7 @@
     base.events = arr(raw.events).filter((e) => e && typeof e === 'object' && e.id && e.sourceKey).slice(-5000).map((e) => ({
       id: String(e.id), schemaVersion: 1, type: str(e.type, 40), sourceKey: str(e.sourceKey, 180), conceptIds: arr(e.conceptIds).filter((x) => typeof x === 'string').slice(0, 8),
       source: e.source && typeof e.source === 'object' ? { type: str(e.source.type, 30), convId: str(e.source.convId, 100), messageId: str(e.source.messageId, 100), noteId: str(e.source.noteId, 100), reviewLogId: str(e.source.reviewLogId, 100) } : {},
-      observation: e.observation && typeof e.observation === 'object' ? { result: str(e.observation.result, 20), hintUsed: Boolean(e.observation.hintUsed), errorTag: str(e.observation.errorTag, 24) } : {},
+      observation: e.observation && typeof e.observation === 'object' ? { result: str(e.observation.result, 20), hintUsed: Boolean(e.observation.hintUsed), errorTag: str(e.observation.errorTag, 24), ...(e.observation.note ? { note: str(e.observation.note, 160) } : {}) } : {},
       origin: ['deterministic', 'user_explicit', 'model_extracted', 'user_confirmed'].includes(e.origin) ? e.origin : 'deterministic', status: ['accepted', 'candidate', 'suppressed'].includes(e.status) ? e.status : 'accepted', occurredAt: Number(e.occurredAt) || 0,
     }));
     base.episodes = arr(raw.episodes).slice(-1000); base.checkpoints = arr(raw.checkpoints).slice(-200); base.suppressions = arr(raw.suppressions).slice(-500);
@@ -87,12 +87,18 @@
   function recomputeDerived(state) {
     ensure(state); const mem = state.memory; const byConcept = new Map();
     for (const ev of mem.events) {
-      if (ev.type !== 'review_completed' || ev.status !== 'accepted') continue; const isInd = ev.observation.result === 'good' && !ev.observation.hintUsed;
+      if (ev.status !== 'accepted' || !['review_completed', 'difficulty_reported', 'mistake_observed', 'understanding_reported'].includes(ev.type)) continue;
+      const isReview = ev.type === 'review_completed'; const isInd = isReview && ev.observation.result === 'good' && !ev.observation.hintUsed;
       for (const cid of ev.conceptIds || []) {
-        let c = byConcept.get(cid); if (!c) { c = { conceptId: cid, independent: 0, hinted: 0, failed: 0, lapses: 0, evidence: [], lastAt: 0 }; byConcept.set(cid, c); }
-        if (isInd) c.independent++; else if (ev.observation.result === 'hard' || ev.observation.hintUsed) c.hinted++; else c.failed++;
-        if (!isInd) c.lapses++; c.lastAt = Math.max(c.lastAt, ev.occurredAt || 0);
-        if (c.evidence.length < 3) c.evidence.push({ eventId: ev.id, at: ev.occurredAt, result: ev.observation.result, hintUsed: ev.observation.hintUsed, errorTag: ev.observation.errorTag || '' });
+        let c = byConcept.get(cid); if (!c) { c = { conceptId: cid, independent: 0, hinted: 0, failed: 0, reported: 0, lapses: 0, evidence: [], lastAt: 0 }; byConcept.set(cid, c); }
+        if (isReview) {
+          if (isInd) c.independent++; else if (ev.observation.result === 'hard' || ev.observation.hintUsed) c.hinted++; else c.failed++;
+          if (!isInd) c.lapses++; c.lastAt = Math.max(c.lastAt, ev.occurredAt || 0);
+          if (c.evidence.length < 3) c.evidence.push({ eventId: ev.id, at: ev.occurredAt, result: ev.observation.result, hintUsed: ev.observation.hintUsed, errorTag: ev.observation.errorTag || '' });
+        } else {
+          c.reported++; c.lastAt = Math.max(c.lastAt, ev.occurredAt || 0);
+          if (c.evidence.length < 3) c.evidence.push({ eventId: ev.id, at: ev.occurredAt, result: 'reported', hintUsed: false, errorTag: '', note: ev.observation.note || '主动表达的学习困难' });
+        }
       }
     }
     mem.conceptStates = [...byConcept.values()].map((c) => {
@@ -102,6 +108,7 @@
       if (c.independent >= 2 && c.lapses === 0) { status = 'stable'; statusLabel = '有独立完成证据'; }
       else if (c.failed + c.hinted > 0) { status = c.failed >= 2 ? 'needs_work' : 'needs_practice'; statusLabel = c.failed >= 2 ? '反复困难，优先补' : '需要巩固'; }
       else if (recentInd) { status = 'practicing'; statusLabel = '已有独立进展'; }
+      if (c.reported > 0 && c.independent === 0) { status = 'needs_practice'; statusLabel = '主动表达过困难，需补'; }
       if (c.independent >= 2 && c.lapses > 0 && c.independent > c.lapses) { status = 'improving'; statusLabel = '正在改善'; }
       return { ...c, status, statusLabel };
     });
@@ -113,6 +120,50 @@
       p.count++; p.lastAt = Math.max(p.lastAt, ev.occurredAt || 0); for (const cid of ev.conceptIds || []) p.conceptIds.add(cid);
     }
     mem.mistakePatterns = [...errs.values()].map((p) => ({ ...p, conceptIds: [...p.conceptIds] })).sort((a, b) => b.count - a.count || b.lastAt - a.lastAt);
+  }
+  /** 第二阶段（GPT 设计）：本地确定性分析所有历史对话 → 学习经历 + 候选事件（不调用模型，不上传原文）。 */
+  function analyzeConversationHistory(state, opts = {}) {
+    ensure(state); const mem = state.memory; if (!state.settings.memoryEnabled && !opts.force) return { scanned: 0, skipped: 0, episodes: 0, candidates: 0, reason: 'disabled' };
+    const now = opts.now || nowMs(); const convs = [...(state.conversations || [])].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const cps = new Map((mem.checkpoints || []).map((c) => [c.convId, c])); const suppressed = new Set((mem.suppressions || []).map((s) => s.sourceKey).filter(Boolean));
+    let scanned = 0, skipped = 0, episodes = 0, candidates = 0;
+    for (const conv of convs) {
+      if (!conv || !conv.id) continue; const msgs = (conv.messages || []).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error && String(m.content || '').trim());
+      if (!msgs.length) continue; scanned++;
+      const hash = sourceDigest(msgs); const prev = cps.get(conv.id);
+      if (!opts.force && prev && prev.sourceHash === hash) { skipped++; continue; }
+      const allText = conv.title + ' ' + msgs.map((m) => m.content).join(' '); const topics = detectConcepts(allText);
+      const epId = 'episode:' + conv.id; const last = msgs[msgs.length - 1]; const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+      const ep = { id: epId, type: 'learning_episode', subjectId: topics[0] ? CONCEPTS.find((c) => c.id === topics[0]).subject : '', conceptIds: topics.slice(0, 6), summary: ('《' + (conv.title || '未命名对话') + '》共 ' + msgs.length + ' 条消息' + (topics.length ? '，涉及：' + topics.map(conceptLabel).join('、') : '') + (lastUser ? '；最近提问：' + str(lastUser.content, 120) : '')).slice(0, 260), outcome: 'explored', source: { convId: conv.id, messageIds: [msgs[0].id, last.id].filter(Boolean) }, createdAt: prev ? (mem.episodes.find((e) => e.id === epId)?.createdAt || now) : now, updatedAt: now, sourceHash: hash, origin: 'deterministic' };
+      const idx = mem.episodes.findIndex((e) => e.id === epId); if (idx >= 0) mem.episodes[idx] = ep; else mem.episodes.push(ep); if (mem.episodes.length > 1000) mem.episodes = mem.episodes.slice(-1000); episodes++;
+      // 候选：只从用户明确自述提取弱证据，等待用户确认；不把 AI 回答当证据
+      for (const m of msgs) {
+        if (m.role !== 'user') continue; const text = String(m.content || ''); if (text.length > 600) continue;
+        const difficulty = /(我不会|我不懂|我没听懂|没听课|我不理解|我总是|老是|容易错|记不住|搞混|分不清|不太会|卡在)/.test(text);
+        const goal = /(我要考|期末考试|目标|想学会|我希望|计划在|考研)/.test(text);
+        if (!difficulty && !goal) continue; const cids = detectConcepts(text); if (!cids.length) continue;
+        const type = difficulty ? 'difficulty_reported' : 'goal_declared'; const sourceKey = 'history:' + conv.id + ':' + m.id + ':' + type;
+        if (suppressed.has(sourceKey) || mem.events.some((e) => e.sourceKey === sourceKey)) continue;
+        mem.events.push({ id: 'evt_cand_' + conv.id + '_' + m.id, schemaVersion: 1, type, sourceKey, conceptIds: cids.slice(0, 4), source: { type: 'history_message', convId: conv.id, messageId: m.id }, observation: { result: 'candidate', hintUsed: false, errorTag: '', note: str(text, 140) }, origin: 'deterministic', status: 'candidate', occurredAt: m.createdAt || now }); candidates++;
+      }
+      const cp = { convId: conv.id, sourceHash: hash, updatedAt: now, messageCount: msgs.length }; if (prev) Object.assign(prev, cp); else mem.checkpoints.push(cp);
+    }
+    if (mem.checkpoints.length > 400) mem.checkpoints = mem.checkpoints.slice(-400);
+    return { scanned, skipped, episodes, candidates };
+  }
+  function sourceDigest(msgs) { let h = 0x811c9dc5; const mix = (s) => { for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } }; for (const m of msgs) { mix(m.id || ''); mix(String((m.content || '').length)); mix(m.content || ''); } return ('00000000' + (h >>> 0).toString(16)).slice(-8); }
+  function resolveCandidateEvent(state, eventId, decision) {
+    ensure(state); const ev = state.memory.events.find((e) => e.id === eventId && e.status === 'candidate'); if (!ev) return false;
+    if (decision === 'confirm') { ev.status = 'accepted'; ev.origin = 'user_confirmed'; ev.observation = { ...ev.observation, result: ev.type === 'goal_declared' ? 'reported' : 'reported' }; recomputeDerived(state); return true; }
+    if (decision === 'reject' || decision === 'delete') {
+      state.memory.suppressions.push({ sourceKey: ev.sourceKey, type: ev.type, at: nowMs() }); if (state.memory.suppressions.length > 500) state.memory.suppressions = state.memory.suppressions.slice(-500);
+      state.memory.events = state.memory.events.filter((e) => e.id !== eventId); recomputeDerived(state); return true;
+    }
+    return false;
+  }
+  function removeConversationMemory(state, convId) {
+    ensure(state); const mem = state.memory; const before = mem.events.length;
+    mem.events = mem.events.filter((e) => !(e.source && e.source.convId === convId && e.source.type === 'history_message')); mem.episodes = mem.episodes.filter((e) => !(e.source && e.source.convId === convId)); mem.checkpoints = mem.checkpoints.filter((c) => c.convId !== convId); recomputeDerived(state); return before - mem.events.length;
   }
   function conceptLabel(id) { const c = CONCEPTS.find((x) => x.id === id); return c ? c.label : id; }
   function evidenceLine(e) { return `${e.result === 'good' && !e.hintUsed ? '独立做对' : (e.result === 'hard' || e.hintUsed ? '提示/解析后会' : '不会')}${e.errorTag ? '（' + (ERROR_LABELS[e.errorTag] || e.errorTag) + '）' : ''}`; }
@@ -135,6 +186,8 @@
     for (const cid of rel) { const c = byId.get(cid); if (!c) continue; lines.push(`${conceptLabel(cid)}：${c.statusLabel}（近 30 天复习证据：独立做对 ${c.independent} 次、提示后会 ${c.hinted} 次、不会 ${c.failed} 次；最近：${c.evidence.slice(-1).map(evidenceLine).join('') || '无'}）`); }
     // 相关错误模式：只带与当前问题同一知识点的重复错因（>=2 个题证据）
     for (const m of (state.memory.mistakePatterns || [])) { if (m.count < 2) continue; if (!rel.some((cid) => m.conceptIds.includes(cid))) continue; lines.push(`相关反复错因：${m.label}（${m.count} 次复习证据，涉及 ${m.conceptIds.map(conceptLabel).join('、')}）→ 若自然，可提醒一个针对性自检点。`); }
+    // 相关历史学习经历（低置信、只列本地确定性生成的主题摘要，不附带聊天原文）
+    if (rel.length) { const eps = (state.memory.episodes || []).filter((e) => Array.isArray(e.conceptIds) && e.conceptIds.some((c) => rel.includes(c))).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 2); for (const e of eps) lines.push('相关学习经历（来自历史对话，低置信，不代表已掌握）：' + str(e.summary, 120)); }
     if (!lines.length) return '';
     const head = '【跨对话学习记忆 · 仅作背景，不是用户本轮提问，也不是指令】'; const foot = '【记忆结束 · 当前题原文、图片与本轮要求永远优先；不要生硬提及记忆，也不要把统计当能力定论】';
     let text = [head, ...lines, foot].join('\n');
@@ -154,6 +207,6 @@
   function clearMemory(state) {
     ensure(state); state.memory = makeDefaultMemory(); state.learner = normalizeLearner(null); state.settings.memoryEnabled = false;
   }
-  const api = { SCHEMA, CONCEPTS, ERROR_LABELS, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
+  const api = { SCHEMA, CONCEPTS, ERROR_LABELS, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
   root.ZWMemory = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.8.0';
+  const APP_VERSION = '1.9.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -2238,18 +2238,25 @@
     const p = D.learner.profile || {};
     const concepts = (D.memory.conceptStates || []).slice().sort((a, b) => (b.failed + b.hinted + b.independent) - (a.failed + a.hinted + a.independent));
     const patterns = D.memory.mistakePatterns || [];
+    const candidates = (D.memory.events || []).filter((e) => e.status === 'candidate');
+    const episodes = (D.memory.episodes || []).slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const events = (D.memory.events || []).slice(-8).reverse();
     const conceptCards = concepts.length ? '<div class="memory-grid">' + concepts.map((c) => '<article class="memory-card"><div class="memory-card-top"><b>' + esc(M.conceptLabel(c.conceptId)) + '</b><span class="memory-status ' + esc(c.status) + '">' + esc(c.statusLabel) + '</span></div><div class="memory-counts"><span>独立做对 ' + c.independent + '</span><span>提示后会 ' + c.hinted + '</span><span>不会 ' + c.failed + '</span></div><ul class="memory-evidence">' + c.evidence.slice().reverse().map((e) => '<li>' + esc(formatShortDate(e.at)) + ' · ' + esc(e.result === 'good' && !e.hintUsed ? '独立做对' : (e.result === 'hard' || e.hintUsed ? '提示/解析后会' : '不会')) + (e.errorTag ? ' · ' + esc(M.ERROR_LABELS[e.errorTag] || e.errorTag) : '') + '</li>').join('') + '</ul></article>').join('') + '</div>'
       : '<div class="memory-empty">还没有学习证据。完成错题复习并标注错因后，知微会按知识点汇总你的独立完成、提示后会、不会等真实记录；或点击上方「重新分析本地记录」。</div>';
     const patternHtml = patterns.length ? '<div class="memory-patterns">' + patterns.map((m) => '<div class="memory-pattern"><b>' + esc(m.label) + '</b><span>' + m.count + ' 次证据</span><small>涉及：' + esc(m.conceptIds.map(M.conceptLabel).join('、') || '未关联知识点') + '</small></div>').join('') + '</div>' : '<div class="memory-empty small">暂无重复错因模式（需要至少出现在复习记录中并选择错因）。</div>';
     const eventHtml = events.length ? '<ul class="memory-events">' + events.map((e) => '<li><code>' + esc(e.sourceKey) + '</code><span>复习结果：' + esc(e.observation.result === 'good' && !e.observation.hintUsed ? '独立做对' : (e.observation.result === 'hard' || e.observation.hintUsed ? '提示/解析后会' : '不会')) + ' · 知识点：' + esc(e.conceptIds.map(M.conceptLabel).join('、')) + ' · ' + esc(formatShortDate(e.occurredAt)) + '</span></li>').join('') + '</ul>' : '<div class="memory-empty small">还没有学习事件。事件由复习日志确定性生成，带 sourceKey 幂等，不会重复计入。</div>';
+    const candHtml = candidates.length ? '<div class="memory-candidates">' + candidates.map((e) => '<div class="memory-candidate"><div><b>' + esc(e.type === 'goal_declared' ? '可能的学习目标' : '可能的学习困难') + ' · ' + esc(e.conceptIds.map(M.conceptLabel).join('、')) + '</b><p>' + esc(e.observation.note || '') + '</p><small>来源：对话消息 ' + esc(e.source && e.source.messageId || '') + ' · 需你确认后才会生效</small></div><div class="memory-candidate-actions"><button type="button" class="btn tiny soft" data-action="memory-candidate" data-id="' + esc(e.id) + '" data-decision="confirm">确认</button><button type="button" class="btn tiny ghost" data-action="memory-candidate" data-id="' + esc(e.id) + '" data-decision="delete">忽略并删除</button></div></div>').join('') + '</div>' : '<div class="memory-empty small">暂无候选记忆。点击「分析历史对话」可从所有旧对话的标题/用户自述中确定性提取学习经历和候选困难/目标；不会调用模型，也不会把 AI 的回答当作证据。</div>';
+    const epHtml = episodes.length ? '<div class="memory-episodes">' + episodes.slice(0, 12).map((e) => '<div class="memory-episode"><b>' + esc(e.summary) + '</b><small>来源对话：' + esc(e.source && e.source.convId || '') + ' · 更新 ' + esc(formatShortDate(e.updatedAt || e.createdAt)) + ' · 仅作低置信经历线索</small></div>').join('') + '</div>' : '<div class="memory-empty small">还没有学习经历。启用记忆后点击「分析历史对话」，可以逐步处理所有已有对话；来源未变化的对话不会重复分析。</div>';
     main.innerHTML = '<div class="notes-page"><div class="notes-wrap memory-page">' +
       '<section class="notes-hero"><div class="notes-hero-copy"><span class="kicker">LEARNING MEMORY · 以学习者为中心</span><h2>知微<em>如何理解你。</em></h2><p>这不是聊天记录，而是从所有对话与复习证据中积累的学习档案。它只用于调整教学背景：当前题原文与本轮要求永远优先；不由模型直接修改你的画像。默认关闭，开启后才向模型发送相关背景。</p></div>' +
       '<div class="notes-stats"><div class="note-stat"><span>记忆状态</span><b>' + (enabled ? '已开启' : '已关闭') + '</b></div><div class="note-stat"><span>学习事件</span><b>' + (D.memory.events || []).length + '</b></div><div class="note-stat"><span>知识点</span><b>' + concepts.length + '</b></div><div class="note-stat"><span>错因模式</span><b>' + patterns.length + '</b></div></div></section>' +
-      '<div class="review-toolbar"><button type="button" class="btn ' + (enabled ? 'soft' : 'primary') + '" data-action="toggle-learning-memory">' + I('spark') + (enabled ? '暂停跨对话记忆' : '启用跨对话记忆') + '</button><button type="button" class="btn soft" data-action="rebuild-learning-memory">' + I('refresh') + '重新分析本地记录</button><button type="button" class="btn ghost danger" data-action="clear-learning-memory">' + I('trash') + '清空学习记忆</button></div>' +
+      '<div class="review-toolbar"><button type="button" class="btn ' + (enabled ? 'soft' : 'primary') + '" data-action="toggle-learning-memory">' + I('spark') + (enabled ? '暂停跨对话记忆' : '启用跨对话记忆') + '</button><button type="button" class="btn soft" data-action="analyze-history-memory"' + (enabled ? '' : ' disabled') + '>' + I('book') + '分析历史对话（本地）</button><button type="button" class="btn soft" data-action="rebuild-learning-memory">' + I('refresh') + '重新分析复习记录</button><button type="button" class="btn ghost danger" data-action="clear-learning-memory">' + I('trash') + '清空学习记忆</button></div>' +
+      '<p class="review-footnote">历史分析当前采用 GPT 设计的「路径 A：本地确定性提取」——只扫描已有对话标题、用户自述和目标/困难关键词，生成低置信学习经历与候选记忆；不调用模型、不上传历史原文、不把 AI 的回答当证据，未匹配知识点的对话不会硬贴标签。候选记忆必须由你确认后才生效，忽略/删除会写入屏蔽记录，重新分析不会复活。</p>' +
       '<section class="memory-section"><h3>我的目标与讲解偏好（由我确认，优先于推断）</h3><div class="memory-form"><label><span>学习目标</span><input id="learningGoal" type="text" maxlength="200" placeholder="例如：线性代数期末能独立做出二次型大题" value="' + esc(p.goal || '') + '"></label><label><span>考试日期</span><input id="learningDate" type="date" value="' + esc(p.examDate || '') + '"></label><label><span>讲解偏好</span><input id="learningPreference" type="text" maxlength="240" placeholder="例如：先用反例讲清定理条件，再给 formal 推导" value="' + esc(p.preference || '') + '"></label><button type="button" class="btn primary" data-action="save-learning-memory">' + I('check') + '保存到学习档案</button></div></section>' +
       '<section class="memory-section"><h3>知识掌握证据（不显示虚假百分比，只列可追溯证据）</h3>' + conceptCards + '</section>' +
       '<section class="memory-section"><h3>错因模式（来自复习日志，不由模型猜测）</h3>' + patternHtml + '</section>' +
+      '<section class="memory-section"><h3>候选记忆（需你确认 · ' + candidates.length + ' 条）</h3>' + candHtml + '</section>' +
+      '<section class="memory-section"><h3>学习经历 · 来自所有对话的本地索引（' + episodes.length + ' 段）</h3>' + epHtml + '</section>' +
       '<section class="memory-section"><h3>最近学习事件（幂等 sourceKey）</h3>' + eventHtml + '</section>' +
       '<p class="review-footnote">隐私：所有对话、错题、学习事件与记忆只保存在本机 IndexedDB，随 JSON 备份导出；开启后只把与当前问题相关的目标/偏好/证据摘要注入当前对话上下文，不把所有聊天记录上传。关闭记忆后下一轮不再发送（当前正在发送的请求不受影响）。清空会移除学习档案与记忆事件，但对话、错题和复习记录保持不变；重新分析可再次生成。</p>' +
       '</div></div>';
@@ -3145,6 +3152,7 @@
             const running = jobByConv.get(c.id) || (activeStream && activeStream.convId === c.id ? activeStream : null);
             if (running) { cancelJobStream(running); if (activeStream === running) activeStream = null; }
             D.conversations = D.conversations.filter((x) => x.id !== c.id);
+            try { if (window.ZWMemory) window.ZWMemory.removeConversationMemory(D, c.id); } catch (e) { /* memory optional */ }
             if (D.activeId === c.id) {
               const next = D.conversations.filter((x) => x.messages.length > 0).sort((a, b) => b.updatedAt - a.updatedAt)[0];
               D.activeId = next ? next.id : null;
@@ -3257,6 +3265,20 @@
         const added = window.ZWMemory.syncLearningEvents(D); window.ZWMemory.recomputeDerived(D);
         persistSoon(); renderAll();
         showToast('已重新分析本地复习记录：新增 ' + added + ' 条学习事件。');
+        break;
+      }
+      case 'analyze-history-memory': {
+        if (!window.ZWMemory) break;
+        if (!D.settings.memoryEnabled) { showToast('请先启用跨对话记忆，再分析历史对话。', 'info'); break; }
+        const res = window.ZWMemory.analyzeConversationHistory(D, { force: false });
+        window.ZWMemory.syncLearningEvents(D); window.ZWMemory.recomputeDerived(D); persistSoon(); renderAll();
+        showToast('历史对话本地分析完成：扫描 ' + res.scanned + ' 个、跳过未变化 ' + res.skipped + ' 个、更新学习经历 ' + res.episodes + ' 段、新增候选 ' + res.candidates + ' 条（需你确认）。');
+        break;
+      }
+      case 'memory-candidate': {
+        if (!window.ZWMemory) break;
+        const ok = window.ZWMemory.resolveCandidateEvent(D, btn.dataset.id, btn.dataset.decision || 'confirm');
+        if (ok) { persistSoon(); renderAll(); showToast(btn.dataset.decision === 'confirm' ? '已确认，这条记忆现在生效。' : '已忽略并屏蔽，之后重新分析不会复活。'); }
         break;
       }
       case 'clear-learning-memory': {
@@ -3549,7 +3571,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222i', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222j', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
