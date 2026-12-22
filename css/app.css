@@ -401,6 +401,8 @@ html[data-theme="dark"] .mode-icon.chat { background: rgba(114, 160, 214, 0.13);
 
 /* ---------- 消息线程 ---------- */
 .thread { max-width: 880px; margin: 0 auto; padding: 2px 0 4px; }
+.thread-more { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 2px 0 20px; color: var(--text-3); font-size: 12px; line-height: 1.6; text-align: center; }
+.thread-more .btn svg { transform: rotate(180deg); }
 .thread-tail { height: 10px; }
 .msg { animation: msgIn 0.34s cubic-bezier(0.2, 0.7, 0.3, 1) both; }
 @keyframes msgIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }

@@ -28,6 +28,8 @@
     modal: null,
     lightbox: null,
     imageCtxCache: new Map(),
+    threadLimits: new Map(),
+    preserveScroll: null,
   };
 
   let activeStream = null;
@@ -594,12 +596,24 @@
       '</div></article>';
   }
   function renderThread(conv) {
-    const lastIdx = conv.messages.length - 1;
-    return '<div class="thread">' + conv.messages.map((m, idx) => {
+    const total = conv.messages.length;
+    const lastIdx = total - 1;
+    const INITIAL = 8, STEP = 8;
+    let limit = state.threadLimits.get(conv.id) || INITIAL;
+    if (activeStream) limit = Math.max(limit, INITIAL);
+    const start = Math.max(0, total - limit);
+    let html = '';
+    if (start > 0) {
+      const more = Math.min(STEP, start);
+      html += '<div class="thread-more"><button type="button" class="btn tiny ghost" data-action="load-earlier" data-conv-id="' + esc(conv.id) + '">' + I('chevronDown') + '显示更早的 ' + more + ' 条消息</button><span>为保持流畅，只先显示最近 ' + (total - start) + ' 条；共 ' + total + ' 条，发给模型的上下文仍是全部历史。</span></div>';
+    }
+    html += conv.messages.slice(start).map((m, offset) => {
+      const idx = start + offset;
       if (m.role === 'user') return renderUserMessage(m);
       const streaming = Boolean(activeStream && activeStream.msgId === m.id);
       return renderAssistantMessage(conv, m, idx === lastIdx, streaming);
-    }).join('') + '</div><div class="thread-tail" aria-hidden="true"></div>';
+    }).join('');
+    return '<div class="thread">' + html + '</div><div class="thread-tail" aria-hidden="true"></div>';
   }
 
   /* ---------------- 输入区 ---------------- */
@@ -689,7 +703,10 @@
       scroll.addEventListener('scroll', () => {
         state.autoScroll = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 140;
       }, { passive: true });
-      if (hasMsgs) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
+      const preserve = state.preserveScroll;
+      state.preserveScroll = null;
+      if (preserve) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight - preserve.height + preserve.top; state.autoScroll = false; });
+      else if (hasMsgs) requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
     }
     const ta = $('#composer');
     if (ta) autosize(ta);
@@ -851,6 +868,16 @@
         }));
       }
       if (!item.content.trim() && !(item.images && item.images.length)) continue;
+      // 连续的用户消息（例如上一轮失败后用户补发「继续」）合并成一条发给模型，避免模型只看到最后一句「继续」
+      const prev = out[out.length - 1];
+      if (item.role === 'user' && prev && prev.role === 'user') {
+        const mergedImages = (prev.images ? prev.images.length : 0) + (item.images ? item.images.length : 0);
+        if (mergedImages <= 4) {
+          if (item.content.trim()) prev.content = prev.content.trim() ? prev.content + '\n\n' + item.content : item.content;
+          if (item.images && item.images.length) prev.images = [...(prev.images || []), ...item.images];
+          continue;
+        }
+      }
       out.push(item);
     }
     while (out.length > 1 && out[0].role !== 'user') out.shift();
@@ -918,7 +945,7 @@
     }
     // 第二轮：如果还是偏大，再把较早图片降一级（仍保留图片，不丢消息）
     const limits = [[720, 0.62], [560, 0.56], [420, 0.5]];
-    for (let level = 0; level < limits.length && total > 9_000_000; level++) {
+    for (let level = 0; level < limits.length && total > 4_000_000; level++) {
       const [edge, quality] = limits[level];
       setStatus('长对话图片较多，正在进一步压缩较早的图片…');
       for (const { m } of older) {
@@ -1065,6 +1092,7 @@
     if (!ev || typeof ev !== 'object') return;
     if (ev.type === 'meta') {
       if (ev.model) a.model = String(ev.model);
+      if (a.statusText) { a.statusText = ''; scheduleStreamPaint(stream); }
       return;
     }
     if (ev.type === 'status' && typeof ev.text === 'string') {
@@ -1072,7 +1100,10 @@
       scheduleStreamPaint(stream);
       return;
     }
-    if (ev.type === 'heartbeat') return; // 仅用于保持连接与客户端看门狗复位
+    if (ev.type === 'heartbeat') { // 仅用于保持连接与客户端看门狗复位
+      if (a.statusText) { a.statusText = ''; scheduleStreamPaint(stream); }
+      return;
+    }
     if (ev.type === 'reasoning' && typeof ev.text === 'string') {
       a.statusText = '';
       a.reasoning = (a.reasoning || '') + ev.text;
@@ -1106,6 +1137,8 @@
     try {
       payload = await optimizeHistoryPayload(payload, stream);
       armWatchdog();
+      assistant.statusText = '正在发送上下文（约 ' + (payloadCharSize(payload) / 1048576).toFixed(1) + ' MB）…';
+      scheduleStreamPaint(stream);
       if (isClientMode()) {
         const clientCfg = window.ZWClientAI.loadConfig();
         await window.ZWClientAI.streamChat({
@@ -1892,6 +1925,16 @@
         break;
       }
       case 'regenerate': regenerate(btn.dataset.msgId); break;
+      case 'load-earlier': {
+        const conv = getActiveConv();
+        if (conv && conv.id === btn.dataset.convId) {
+          const sc = $('#chatScroll');
+          state.preserveScroll = sc ? { height: sc.scrollHeight, top: sc.scrollTop } : null;
+          state.threadLimits.set(conv.id, (state.threadLimits.get(conv.id) || 8) + 8);
+          renderChatPage();
+        }
+        break;
+      }
       case 'followup': submitMessage(btn.dataset.text || '', { override: true }); break;
       case 'save-note': {
         const conv = getActiveConv();
