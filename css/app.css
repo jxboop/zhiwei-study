@@ -1126,3 +1126,24 @@ html[data-theme="dark"] .btn.primary { color: #f2faf7; background: linear-gradie
 .memory-ai-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 14px; background: var(--card-2); border: 1px solid var(--line); }
 .memory-ai-row b { font-size: 13px; } .memory-ai-row small { display: block; margin-top: 2px; color: var(--text-2); font-size: 11.5px; line-height: 1.55; }
 @media (max-width: 720px) { .memory-ai-row { flex-direction: column; align-items: flex-start; } }
+
+/* LearningPlanner 今日建议 + 知识地图（GPT 3.0 架构 M3 切片，v2.1.0） */
+.memory-plan-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; font-size: 12.5px; color: var(--text-2); }
+.memory-plan-list { display: grid; gap: 8px; }
+.memory-plan-item { padding: 11px 13px; border-radius: 14px; background: var(--card-2); border: 1px solid var(--line); }
+.memory-plan-item.completed { opacity: .65; } .memory-plan-item.skipped { opacity: .5; }
+.memory-plan-top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.memory-plan-top b { font-size: 13.5px; } .memory-plan-top em { margin-left: auto; font-style: normal; font-size: 11.5px; color: var(--accent-ink); white-space: nowrap; }
+.memory-plan-type { padding: 2px 7px; border-radius: 99px; background: var(--accent-soft); color: var(--accent-ink); font-size: 10.5px; font-weight: 650; }
+.memory-plan-item small { display: block; margin-top: 4px; color: var(--text-2); font-size: 12px; line-height: 1.65; }
+.memory-plan-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
+.memory-plan-status { font-size: 11px; color: var(--text-3); }
+.memory-map-groups { display: grid; gap: 14px; }
+.memory-map-group h4 { margin: 0 0 8px; font-size: 13px; color: var(--accent-ink); }
+.memory-map-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.memory-map-node { text-align: left; padding: 10px 11px; border-radius: 13px; background: var(--card-2); border: 1px solid var(--line); color: var(--text); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.memory-map-node:hover { border-color: var(--accent); }
+.memory-map-node b { font-size: 12.5px; } .memory-map-node small { font-size: 10.5px; color: var(--text-2); line-height: 1.55; }
+.memory-map-node.stage-stable { border-left: 3px solid var(--ok); } .memory-map-node.stage-independent { border-left: 3px solid var(--accent); } .memory-map-node.stage-practicing { border-left: 3px solid var(--warm); } .memory-map-node.due { box-shadow: inset 0 0 0 1px var(--warm); }
+.memory-detail h3 { margin: 14px 0 5px; font-size: 14px; } .memory-detail ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.7; color: var(--text-2); }
+@media (max-width: 720px) { .memory-map-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

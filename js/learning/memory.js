@@ -47,7 +47,7 @@
   function str(v, max = 200) { return typeof v === 'string' ? v.replace(/[【】\u0000-\u001f]+/g, ' ').trim().slice(0, max).trim() : ''; }
   const arr = (v) => (Array.isArray(v) ? v : []);
   function makeDefaultLearner() { return { id: 'local-default', profile: { goal: '', examDate: '', explanationStyle: '', preference: '', updatedAt: 0 }, goals: [] }; }
-  function makeDefaultMemory() { return { schemaVersion: SCHEMA, preferences: [], events: [], episodes: [], conceptStates: [], mistakePatterns: [], suppressions: [], checkpoints: [] }; }
+  function makeDefaultMemory() { return { schemaVersion: SCHEMA, preferences: [], events: [], episodes: [], conceptStates: [], mistakePatterns: [], suppressions: [], checkpoints: [], planStatus: {} }; }
   function normalizeMemory(raw) {
     const base = makeDefaultMemory(); if (!raw || typeof raw !== 'object') return base;
     base.preferences = arr(raw.preferences).filter((p) => p && typeof p === 'object' && p.key).slice(0, 100).map((p) => ({ key: str(p.key, 60), value: str(p.value, 160), origin: ['explicit', 'manual', 'inferred'].includes(p.origin) ? p.origin : 'inferred', status: ['confirmed', 'candidate', 'suppressed'].includes(p.status) ? p.status : 'candidate', updatedAt: Number(p.updatedAt) || 0 }));
@@ -60,6 +60,7 @@
     }));
     base.episodes = arr(raw.episodes).slice(-1000); base.checkpoints = arr(raw.checkpoints).slice(-200); base.suppressions = arr(raw.suppressions).slice(-500);
     base.conceptStates = arr(raw.conceptStates).slice(0, 300); base.mistakePatterns = arr(raw.mistakePatterns).slice(0, 100);
+    base.planStatus = raw.planStatus && typeof raw.planStatus === 'object' && !Array.isArray(raw.planStatus) ? Object.fromEntries(Object.entries(raw.planStatus).slice(-300).filter(([k, v]) => typeof v === 'string' && ['proposed', 'accepted', 'completed', 'skipped'].includes(v)).map(([k, v]) => [String(k).slice(0, 120), v])) : {};
     return base;
   }
   function normalizeLearner(raw) {
@@ -320,9 +321,42 @@
       { key: 'preference', value: p.preference, origin: 'manual', status: p.preference ? 'confirmed' : 'candidate', updatedAt: now },
     ].filter((x) => x.value);
   }
+  /** GPT 3.0 架构 8.1：本地规则 LearningPlanner，生成有限、可解释的今日建议（AI 非必要）。 */
+  function generateLearningPlan(state, opts = {}) {
+    ensure(state); const now = opts.now || nowMs(); const budget = Math.max(5, Math.min(180, Number(opts.minutes || state.settings.studyMinutes || 20)));
+    const date = localDayKey(now); const statusMap = state.memory.planStatus || {}; const candidates = [];
+    const add = (o) => { const id = 'plan:' + date + ':' + o.type + ':' + o.targetIds.join('+'); if (statusMap[id] === 'skipped' || statusMap[id] === 'completed') return; candidates.push({ ...o, id, status: statusMap[id] || 'proposed' }); };
+    const notes = state.notes || [];
+    // 1) 到期复习（含已逾期），按逾期程度提权
+    for (const r of (state.reviews || [])) { if (!r || r.dueAt > now) continue; const n = notes.find((x) => x.id === r.questionId && !x.mastered); if (!n) continue; const cids = detectConcepts((n.title || '') + ' ' + (n.question || '')); const overdueDays = Math.max(0, Math.floor((now - r.dueAt) / 86400000)); add({ type: 'review', targetIds: [n.id], title: '闭卷复习：' + (n.title || '错题'), estimatedMinutes: 5, priority: 100 + Math.min(30, overdueDays * 3) + (r.lapses ? 5 : 0), reasonCodes: ['due_review', 'goal_related'], reason: overdueDays > 0 ? '已逾期 ' + overdueDays + ' 天的到期复习' : '今日到期的闭卷复习', conceptIds: cids }); }
+    // 2) 近期重复错因（>=2 次）→ 针对性纠错
+    for (const m of (state.memory.mistakePatterns || [])) { if (!m || m.count < 2) continue; const cids = (m.conceptIds || []).filter((id) => CONCEPTS.some((c) => c.id === id)); if (!cids.length) continue; add({ type: 'repair', targetIds: cids, title: '针对纠错：' + m.label, estimatedMinutes: 6, priority: 85 + Math.min(20, m.count * 2), reasonCodes: ['repeated_mistake'], reason: '近 30 天重复出现「' + m.label + '」' + m.count + ' 次（' + cids.map(conceptLabel).join('、') + '）', conceptIds: cids }); }
+    const byId = new Map((state.memory.conceptStates || []).map((c) => [c.conceptId, c]));
+    // 3) 前置知识缺口：仅当相关知识点已有薄弱/失败/待验证证据时提示补前置
+    const weakTargets = (state.memory.conceptStates || []).filter((c) => { const e = evaluateConceptState(c, now); return e.reviewDue || (c.failed + c.hinted > 0 && c.verificationStreak === 0); });
+    for (const c of weakTargets) { const def = CONCEPTS.find((x) => x.id === c.conceptId); if (!def) continue; for (const pid of def.prerequisites || []) { const pc = byId.get(pid); const pe = evaluateConceptState(pc || { conceptId: pid }, now); if (pc && (pc.failed + pc.hinted + pc.reported > 0) && (pc.verificationStreak || 0) === 0) add({ type: 'repair', targetIds: [pid], title: '补前置：' + conceptLabel(pid), estimatedMinutes: 6, priority: 80 + Math.min(10, pc.failed + pc.hinted), reasonCodes: ['prerequisite_gap'], reason: '前置知识「' + conceptLabel(pid) + '」薄弱，阻碍「' + conceptLabel(c.conceptId) + '」的掌握', conceptIds: [pid] }); } }
+    // 4) 需要独立验证的知识点
+    for (const c of (state.memory.conceptStates || [])) { const ev = evaluateConceptState(c, now); if (!ev.reviewDue) continue; add({ type: 'verify', targetIds: [c.conceptId], title: '独立验证：' + conceptLabel(c.conceptId), estimatedMinutes: 5, priority: 70 + Math.min(15, Math.floor((now - c.lastVerifiedAt) / 86400000 / 7)), reasonCodes: ['verification_due'], reason: ev.reviewReason + '；先独立完成，不直接判定遗忘', conceptIds: [c.conceptId] }); }
+    // 5) 继续最近的学习活动（最近 7 天有更新且有内容的对话）
+    const recentConv = [...(state.conversations || [])].filter((c) => c && c.updatedAt && now - c.updatedAt < 7 * 86400000 && (c.messages || []).length > 0).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    if (recentConv) add({ type: 'continue', targetIds: [recentConv.id], title: '继续：' + (recentConv.title || '最近对话'), estimatedMinutes: 5, priority: 40, reasonCodes: ['recent_activity'], reason: '继续最近的学习活动（' + recentConv.title + '）', conceptIds: detectConcepts(recentConv.title || '') });
+    // 去重：同类型+同目标只留最高优先级；排序稳定；贪心适配可用时长；最多 5 项
+    const best = new Map(); for (const it of candidates) { const key = it.type + '|' + it.targetIds.join('+'); const old = best.get(key); if (!old || it.priority > old.priority) best.set(key, it); }
+    const sorted = [...best.values()].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id)); const items = []; let used = 0;
+    for (const it of sorted) { if (items.length >= 5) break; if (used + it.estimatedMinutes > budget && items.length > 0) continue; items.push(it); used += it.estimatedMinutes; if (used >= budget) break; }
+    return { id: 'plan:' + date + ':' + budget, date, minutes: budget, estimatedMinutes: used, items, generatedAt: now, source: 'local_rules' };
+  }
+  function conceptDetail(state, conceptId, now = nowMs()) {
+    ensure(state); const c = (state.memory.conceptStates || []).find((x) => x.conceptId === conceptId) || { conceptId, independent: 0, hinted: 0, failed: 0, reported: 0, lapses: 0, evidence: [], lastVerifiedAt: 0, verificationStreak: 0 };
+    const def = CONCEPTS.find((x) => x.id === conceptId) || { id: conceptId, label: conceptId, subject: '', prerequisites: [], keywords: [] };
+    const relatedNotes = (state.notes || []).filter((n) => detectConcepts((n.title || '') + ' ' + (n.question || '')).includes(conceptId));
+    const relatedMistakes = (state.memory.mistakePatterns || []).filter((m) => (m.conceptIds || []).includes(conceptId));
+    const relatedEpisodes = (state.memory.episodes || []).filter((e) => (e.conceptIds || []).includes(conceptId)).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 5);
+    return { conceptId, label: def.label, subject: def.subject, prerequisites: def.prerequisites || [], state: c, evaluation: evaluateConceptState(c, now), relatedNotes, relatedMistakes, relatedEpisodes };
+  }
   function clearMemory(state) {
     ensure(state); state.memory = makeDefaultMemory(); state.learner = normalizeLearner(null); state.settings.memoryEnabled = false;
   }
-  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, ingestAiCandidates, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
+  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, generateLearningPlan, conceptDetail, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, ingestAiCandidates, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
   root.ZWMemory = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

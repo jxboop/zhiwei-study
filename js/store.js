@@ -8,7 +8,7 @@
   const STATE_KEY = 'state';
   const LS_KEY = 'zhiwei.state.v1';
 
-  const DEFAULT_SETTINGS = Object.freeze({ mode: 'solve', theme: 'auto', reading: 'normal', contextCompress: true, progressiveHints: false });
+  const DEFAULT_SETTINGS = Object.freeze({ mode: 'solve', theme: 'auto', reading: 'normal', contextCompress: true, progressiveHints: false, studyMinutes: 20 });
 
   function makeDefaultState() {
     const s = {
@@ -155,6 +155,7 @@
       reading: ['normal', 'comfortable', 'large'].includes(settingsRaw.reading) ? settingsRaw.reading : 'normal',
       contextCompress: settingsRaw.contextCompress !== false,
       progressiveHints: Boolean(settingsRaw.progressiveHints),
+      studyMinutes: [10, 20, 30].includes(Number(settingsRaw.studyMinutes)) ? Number(settingsRaw.studyMinutes) : 20,
       ...(window.ZWMemory ? window.ZWMemory.normalizeSettings(settingsRaw) : {}),
     };
     if (window.ZWMemory) { base.learner = window.ZWMemory.normalizeLearner(raw.learner); base.memory = window.ZWMemory.normalizeMemory(raw.memory); }
