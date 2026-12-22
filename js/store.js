@@ -8,7 +8,7 @@
   const STATE_KEY = 'state';
   const LS_KEY = 'zhiwei.state.v1';
 
-  const DEFAULT_SETTINGS = Object.freeze({ mode: 'solve', theme: 'auto', reading: 'normal' });
+  const DEFAULT_SETTINGS = Object.freeze({ mode: 'solve', theme: 'auto', reading: 'normal', contextCompress: true });
 
   function makeDefaultState() {
     return {
@@ -79,6 +79,17 @@
       }
       if (raw.finishReason) msg.finishReason = String(raw.finishReason);
       if (raw.stopped) msg.stopped = true;
+      if (Array.isArray(raw.artifacts)) {
+        const arts = raw.artifacts.filter((a) => a && typeof a === 'object' && (a.type === 'plot_function' || a.type === 'plot_vectors')).slice(0, 20).map((a) => {
+          if (a.type === 'plot_function') {
+            const pts = Array.isArray(a.points) ? a.points.slice(0, 400).map((p) => (Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])) ? [Number(p[0]), Number(p[1])] : null)) : [];
+            return { id: String(a.id || '').slice(0, 80), type: 'plot_function', title: String(a.title || '').slice(0, 120), expression: String(a.expression || '').slice(0, 200), xMin: Number(a.xMin), xMax: Number(a.xMax), yMin: Number(a.yMin), yMax: Number(a.yMax), points: pts };
+          }
+          const vectors = Array.isArray(a.vectors) ? a.vectors.slice(0, 8).filter((v) => v && Number.isFinite(Number(v.x)) && Number.isFinite(Number(v.y))).map((v) => ({ x: Number(v.x), y: Number(v.y), label: String(v.label || '').slice(0, 24) })) : [];
+          return { id: String(a.id || '').slice(0, 80), type: 'plot_vectors', title: String(a.title || '').slice(0, 120), vectors, showSpan: Boolean(a.showSpan) };
+        });
+        if (arts.length) msg.artifacts = arts;
+      }
     }
     // 保留没有内容的 assistant 占位（旧版卡住/流式中途关闭会留下它），由界面恢复流程转成可重试错误
     if (!msg.content.trim() && !(msg.images && msg.images.length) && !msg.error && msg.role !== 'assistant') return null;
@@ -91,7 +102,7 @@
     const messages = Array.isArray(raw.messages)
       ? raw.messages.map((m, i) => normalizeMessage(m, created + i)).filter(Boolean)
       : [];
-    return {
+    const out = {
       id: String(raw.id || uid('conv')),
       title: String(raw.title || '新对话').trim().slice(0, 80) || '新对话',
       mode: raw.mode === 'chat' ? 'chat' : 'solve',
@@ -100,6 +111,15 @@
       updatedAt: toTime(raw.updatedAt, messages.length ? messages[messages.length - 1].createdAt : created),
       messages,
     };
+    if (raw.contextSummary && typeof raw.contextSummary === 'object' && !Array.isArray(raw.contextSummary)) {
+      const cs = raw.contextSummary;
+      const summary = { version: 1, throughMessageId: String(cs.throughMessageId || ''), sourceHash: String(cs.sourceHash || ''), updatedAt: toTime(cs.updatedAt, now), model: String(cs.model || '').slice(0, 80) };
+      for (const k of ['topics', 'facts', 'formulas', 'mistakes', 'unresolved', 'imageRefs']) {
+        summary[k] = Array.isArray(cs[k]) ? cs[k].filter((x) => typeof x === 'string' && x.trim()).slice(0, 30).map((x) => x.slice(0, 300)) : [];
+      }
+      if (summary.throughMessageId && summary.sourceHash) out.contextSummary = summary;
+    }
+    return out;
   }
 
   function normalizeNote(raw, now) {
@@ -131,6 +151,7 @@
       mode: settingsRaw.mode === 'chat' ? 'chat' : 'solve',
       theme: ['auto', 'light', 'dark'].includes(settingsRaw.theme) ? settingsRaw.theme : 'auto',
       reading: ['normal', 'comfortable', 'large'].includes(settingsRaw.reading) ? settingsRaw.reading : 'normal',
+      contextCompress: settingsRaw.contextCompress !== false,
     };
     if (Array.isArray(raw.conversations)) {
       const seen = new Set();

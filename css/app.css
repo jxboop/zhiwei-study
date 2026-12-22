@@ -1002,3 +1002,49 @@ html[data-theme="dark"] .btn.primary { color: #f2faf7; background: linear-gradie
   .review-hero .note-stat { flex: 1; min-width: 72px; }
   .review-title { flex-basis: 100%; order: 5; }
 }
+
+/* ============================================================
+   上下文工作区 / 检查点摘要（v1.4.0）
+   ============================================================ */
+.composer-meta { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.context-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--card-2); color: var(--text-2); font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.context-chip:hover { border-color: var(--accent); color: var(--accent-ink); }
+.context-chip.compressed { background: var(--accent-soft); border-color: transparent; color: var(--accent-ink); }
+.context-chip svg { width: 12px; height: 12px; }
+.ctx-modal { font-size: 13.5px; line-height: 1.75; }
+.ctx-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.ctx-stats > div { padding: 9px 10px; border-radius: 13px; background: var(--card-2); border: 1px solid var(--line); }
+.ctx-stats span { display: block; font-size: 10.5px; color: var(--text-3); }
+.ctx-stats b { display: block; font-size: 14px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.ctx-explain { margin: 8px 0; color: var(--text-2); }
+.ctx-explain code { font-size: 11.5px; background: var(--code-bg); padding: 1px 4px; border-radius: 4px; }
+.ctx-empty { padding: 12px 14px; border-radius: 12px; background: var(--accent-softer); color: var(--text-2); }
+.ctx-summary { margin-top: 10px; display: grid; gap: 10px; }
+.ctx-section { padding: 11px 13px; border-radius: 13px; background: var(--card-2); border: 1px solid var(--line); }
+.ctx-section h4 { margin: 0 0 5px; font-size: 13px; color: var(--accent-ink); }
+.ctx-section ul { margin: 0; padding-left: 18px; }
+.ctx-section li { margin: 2px 0; }
+@media (max-width: 720px) {
+  .ctx-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .composer-meta { justify-content: flex-end; }
+}
+
+/* ============================================================
+   数学工具 artifacts（确定性 SVG 图）v1.4.0
+   ============================================================ */
+.artifact-slot { display: grid; gap: 10px; margin: 10px 0 2px; }
+.artifact-slot:empty { display: none; }
+.artifact-card { border: 1px solid var(--line); border-radius: 18px; background: var(--card-2); padding: 10px 12px 9px; max-width: 660px; overflow: hidden; box-shadow: 0 10px 24px -20px rgba(15, 55, 45, 0.4); }
+.artifact-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 4px; font-size: 13px; }
+.artifact-head b { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.artifact-badge { display: inline-flex; align-items: center; gap: 3px; padding: 2px 7px; border-radius: 99px; background: var(--accent-soft); color: var(--accent-ink); font-size: 10.5px; font-weight: 650; white-space: nowrap; }
+.artifact-badge svg { width: 11px; height: 11px; }
+.artifact-svg { display: block; width: 100%; height: auto; margin: 2px 0 4px; border-radius: 10px; background: var(--card-solid); }
+.artifact-svg .grid line { stroke: var(--line); stroke-width: 1; }
+.artifact-svg .axis { stroke: var(--text-3); stroke-width: 1.2; opacity: 0.65; }
+.artifact-svg .curve { fill: none; stroke: var(--accent); stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round; }
+.artifact-svg .span { stroke: var(--warm); stroke-width: 14; opacity: 0.16; stroke-linecap: round; }
+.artifact-svg text { font-size: 11px; fill: var(--text-2); font-family: inherit; }
+.artifact-svg .labels text { fill: var(--text-3); font-size: 10px; }
+.artifact-cap { color: var(--text-3); font-size: 11px; line-height: 1.6; }
+.artifact-cap code { background: var(--code-bg); padding: 1px 4px; border-radius: 4px; color: var(--text-2); font-size: 11px; }

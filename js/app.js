@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.3.0';
+  const APP_VERSION = '1.4.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -39,6 +39,7 @@
   const runningJobs = new Map(); // jobId -> stream（电脑端后台思考任务）
   const jobByConv = new Map();   // convId -> stream
   const resumeInFlight = new Set();
+  const summaryInFlight = new Set();
   const PENDING_JOBS_KEY = 'zhiwei.pending.jobs.v1';
   // 轻量恢复索引：即使整库 IndexedDB 写盘很慢/失败，jobId 也能同步存进 localStorage，刷新后仍可接续
   function readPendingJobs() {
@@ -635,6 +636,75 @@
       '<button type="button" class="followup-chip" data-action="followup" data-text="' + esc(t) + '">' + esc(t) + '</button>'
     ).join('') + '</div>';
   }
+  function artifactSvgPlotFunction(a) {
+    const W = 640, H = 360, P = 46;
+    const xMin = Number(a.xMin), xMax = Number(a.xMax), yMin = Number(a.yMin), yMax = Number(a.yMax);
+    if (![xMin, xMax, yMin, yMax].every(Number.isFinite) || !(xMax > xMin) || !(yMax > yMin)) return '';
+    const sx = (x) => P + ((x - xMin) / (xMax - xMin)) * (W - 2 * P);
+    const sy = (y) => H - P - ((y - yMin) / (yMax - yMin)) * (H - 2 * P);
+    const pts = Array.isArray(a.points) ? a.points : [];
+    let d = '', pen = false;
+    for (const pt of pts) {
+      if (!Array.isArray(pt) || !Number.isFinite(Number(pt[0])) || !Number.isFinite(Number(pt[1]))) { pen = false; continue; }
+      const px = sx(Number(pt[0])), py = sy(Number(pt[1]));
+      if (!Number.isFinite(px) || !Number.isFinite(py) || py < P - 240 || py > H - P + 240) { pen = false; continue; }
+      d += (pen ? 'L' : 'M') + px.toFixed(1) + ' ' + py.toFixed(1) + ' '; pen = true;
+    }
+    if (!d) return '';
+    let grid = '';
+    for (let i = 0; i <= 4; i++) {
+      const gx = P + ((W - 2 * P) * i) / 4, gy = P + ((H - 2 * P) * i) / 4;
+      grid += '<line x1="' + gx.toFixed(1) + '" y1="' + P + '" x2="' + gx.toFixed(1) + '" y2="' + (H - P) + '"/><line x1="' + P + '" y1="' + gy.toFixed(1) + '" x2="' + (W - P) + '" y2="' + gy.toFixed(1) + '"/>';
+    }
+    const x0 = xMin <= 0 && xMax >= 0 ? sx(0) : null, y0 = yMin <= 0 && yMax >= 0 ? sy(0) : null;
+    const axes = (x0 !== null ? '<line class="axis" x1="' + x0.toFixed(1) + '" y1="' + P + '" x2="' + x0.toFixed(1) + '" y2="' + (H - P) + '"/>' : '') +
+      (y0 !== null ? '<line class="axis" x1="' + P + '" y1="' + y0.toFixed(1) + '" x2="' + (W - P) + '" y2="' + y0.toFixed(1) + '"/>' : '');
+    const clip = 'clip_' + String(a.id || 'f').replace(/[^a-zA-Z0-9_]/g, '').slice(-20);
+    const yLabels = '<text x="' + (P + 4) + '" y="' + (H - P + 14) + '">x: ' + esc(fmtNum(xMin)) + ' → ' + esc(fmtNum(xMax)) + '</text><text x="' + (P + 4) + '" y="' + (P - 10) + '">y: ' + esc(fmtNum(yMin)) + ' → ' + esc(fmtNum(yMax)) + '</text>';
+    return '<svg class="artifact-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="函数图像 ' + esc(a.expression || '') + '"><defs><clipPath id="' + clip + '"><rect x="' + P + '" y="' + P + '" width="' + (W - 2 * P) + '" height="' + (H - 2 * P) + '"/></clipPath></defs><g class="grid">' + grid + '</g><g class="axes">' + axes + '</g><path class="curve" clip-path="url(#' + clip + ')" d="' + d.trim() + '"/><g class="labels">' + yLabels + '</g></svg>';
+  }
+  function artifactSvgPlotVectors(a) {
+    const vectors = (Array.isArray(a.vectors) ? a.vectors : []).filter((v) => v && Number.isFinite(Number(v.x)) && Number.isFinite(Number(v.y))).slice(0, 8);
+    if (!vectors.length) return '';
+    const W = 430, H = 360, P = 30, cx = W / 2, cy = H / 2;
+    let R = 1; for (const v of vectors) R = Math.max(R, Math.abs(Number(v.x)), Math.abs(Number(v.y)));
+    R *= 1.25;
+    const sx = (x) => cx + (Number(x) / R) * (W / 2 - P), sy = (y) => cy - (Number(y) / R) * (H / 2 - P);
+    const colors = ['#176b5b', '#c48536', '#b84b6b', '#3b6ea8', '#7a5bb3', '#2b8b8b', '#9b6b2f', '#4a6d3a'];
+    let grid = '';
+    for (let i = -2; i <= 2; i++) { const gx = cx + (i / 2) * (W / 2 - P), gy = cy + (i / 2) * (H / 2 - P); grid += '<line x1="' + gx.toFixed(1) + '" y1="' + P + '" x2="' + gx.toFixed(1) + '" y2="' + (H - P) + '"/><line x1="' + P + '" y1="' + gy.toFixed(1) + '" x2="' + (W - P) + '" y2="' + gy.toFixed(1) + '"/>'; }
+    const markerId = 'arrow_' + String(a.id || 'v').replace(/[^a-zA-Z0-9_]/g, '').slice(-20);
+    let span = '';
+    if (a.showSpan) {
+      const f = vectors.find((v) => Math.abs(Number(v.x)) + Math.abs(Number(v.y)) > 1e-12);
+      if (f) { const len = Math.hypot(Number(f.x), Number(f.y)); const ex = (Number(f.x) / len) * R, ey = (Number(f.y) / len) * R; span = '<line class="span" x1="' + sx(-ex).toFixed(1) + '" y1="' + sy(-ey).toFixed(1) + '" x2="' + sx(ex).toFixed(1) + '" y2="' + sy(ey).toFixed(1) + '"/>'; }
+    }
+    let arrows = '', defsInner = '';
+    vectors.forEach((v, i) => {
+      const col = colors[i % colors.length]; const tx = sx(v.x), ty = sy(v.y); const label = String(v.label || '').trim() || ('v' + (i + 1));
+      defsInner += '<marker id="' + markerId + '_' + i + '" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="' + col + '"/></marker>';
+      arrows += '<line x1="' + cx + '" y1="' + cy + '" x2="' + tx.toFixed(1) + '" y2="' + ty.toFixed(1) + '" stroke="' + col + '" marker-end="url(#' + markerId + '_' + i + ')"/>' +
+        '<circle cx="' + tx.toFixed(1) + '" cy="' + ty.toFixed(1) + '" r="3.2" fill="' + col + '"/>' +
+        '<text x="' + (tx + (tx >= cx ? 8 : -8)).toFixed(1) + '" y="' + (ty + (ty <= cy ? -8 : 16)).toFixed(1) + '" text-anchor="' + (tx >= cx ? 'start' : 'end') + '" fill="' + col + '">' + esc(label) + ' (' + esc(fmtNum(v.x)) + ', ' + esc(fmtNum(v.y)) + ')</text>';
+    });
+    return '<svg class="artifact-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="向量示意图"><defs>' + defsInner + '</defs><g class="grid">' + grid + '</g><line class="axis" x1="' + (P - 10) + '" y1="' + cy + '" x2="' + (W - P + 10) + '" y2="' + cy + '"/><line class="axis" x1="' + cx + '" y1="' + (P - 10) + '" x2="' + cx + '" y2="' + (H - P + 10) + '"/>' + span + arrows + '</svg>';
+  }
+  function renderArtifacts(list) {
+    if (!Array.isArray(list) || !list.length) return '';
+    return list.map((a) => {
+      if (!a || typeof a !== 'object') return '';
+      if (a.type === 'plot_function') {
+        const svg = artifactSvgPlotFunction(a); if (!svg) return '';
+        return '<div class="artifact-card" data-artifact-type="plot_function"><div class="artifact-head"><span class="artifact-badge">' + I('check') + '确定性绘图</span><b>' + esc(a.title || '函数图像') + '</b></div>' + svg + '<div class="artifact-cap">由 plot_function 计算坐标并绘制；曲线表达式：<code>' + esc(a.expression || '') + '</code></div></div>';
+      }
+      if (a.type === 'plot_vectors') {
+        const svg = artifactSvgPlotVectors(a); if (!svg) return '';
+        return '<div class="artifact-card" data-artifact-type="plot_vectors"><div class="artifact-head"><span class="artifact-badge">' + I('check') + '确定性绘图</span><b>' + esc(a.title || '向量示意图') + '</b></div>' + svg + (a.showSpan ? '<div class="artifact-cap">半透明直线表示这些向量张成的 span（线性组合的所有可能方向）。</div>' : '') + '</div>';
+      }
+      return '';
+    }).join('');
+  }
+  function fmtNum(v) { const n = Number(v); if (!Number.isFinite(n)) return ''; return String(Math.round(n * 1000) / 1000); }
   function renderAssistantMessage(conv, m, isLast, streaming) {
     const hasContent = Boolean(m.content);
     const saved = D.notes.some((n) => n.sourceMsgId === m.id);
@@ -666,6 +736,7 @@
       '<div class="assistant-head"><span class="assistant-name">知微</span><span class="assistant-tag">' + (conv.mode === 'solve' ? '讲题' : '畅聊') + '</span></div>' +
       '<div class="reasoning-slot">' + reasoningHtml + '</div>' +
       '<div class="md-body markdown' + (!hasContent ? ' is-pending' : '') + '">' + (hasContent ? body : (streaming && !m.reasoning ? '<div class="typing-indicator"><span></span><span></span><span></span><em>' + (conv.mode === 'solve' ? '正在读题、理清思路' : '知微正在想') + '</em></div>' : '')) + '</div>' +
+      '<div class="artifact-slot">' + renderArtifacts(m.artifacts) + '</div>' +
       '<div class="msg-error-slot">' + (m.error ? renderErrorCard(m, isLast, conv) : '') + '</div>' +
       '<div class="assistant-foot-slot">' + foot + '</div>' +
       '</div></article>';
@@ -680,7 +751,7 @@
     let html = '';
     if (start > 0) {
       const more = Math.min(STEP, start);
-      html += '<div class="thread-more"><button type="button" class="btn tiny ghost" data-action="load-earlier" data-conv-id="' + esc(conv.id) + '">' + I('chevronDown') + '显示更早的 ' + more + ' 条消息</button><span>为保持流畅，只先显示最近 ' + (total - start) + ' 条；共 ' + total + ' 条，发给模型的上下文仍是全部历史。</span></div>';
+      html += '<div class="thread-more"><button type="button" class="btn tiny ghost" data-action="load-earlier" data-conv-id="' + esc(conv.id) + '">' + I('chevronDown') + '显示更早的 ' + more + ' 条消息</button><span>为保持流畅，只先显示最近 ' + (total - start) + ' 条；共 ' + total + ' 条，完整原文保存在本地。发给模型的工作上下文见下方「上下文」。</span></div>';
     }
     html += conv.messages.slice(start).map((m, offset) => {
       const idx = start + offset;
@@ -727,7 +798,7 @@
       '</div></div>' +
       '<div class="symbol-palette" id="symbolPalette"' + (state.symbolsOpen ? '' : ' hidden') + '><span class="symbol-tip">点一下插入 LaTeX：</span>' + symbolPaletteHtml() + '</div>' +
       '</div>' +
-      '<div class="composer-foot"><span>' + (activeStream ? '正在生成，可随时停止' : '回答由 AI 生成，重要结论请自行验算') + '</span><span class="composer-secure">' + I('lock') + privacyLabels().short + '</span></div>';
+      '<div class="composer-foot"><span>' + (activeStream ? '正在生成，可随时停止' : '回答由 AI 生成，重要结论请自行验算') + '</span><span class="composer-meta">' + contextChipHtml(conv) + '<span class="composer-secure">' + I('lock') + privacyLabels().short + '</span></span></div>';
   }
   function autosize(ta) {
     if (!ta) return;
@@ -940,9 +1011,9 @@
   }
 
   /* ---------------- 发送与流式回答 ---------------- */
-  function buildHistoryPayload(conv, excludeId) {
+  function buildHistoryPayload(conv, excludeId, metaOut) {
     const src = conv.messages.filter((m) => m.id !== excludeId && (m.role === 'user' || m.role === 'assistant') && !m.error);
-    const out = [];
+    const raw = [];
     for (const m of src) {
       const item = { role: m.role, content: m.content || '' };
       if (m.role === 'user' && m.images && m.images.length) {
@@ -953,6 +1024,25 @@
         }));
       }
       if (!item.content.trim() && !(item.images && item.images.length)) continue;
+      if (m.id) item.id = m.id;
+      raw.push(item);
+    }
+    // 完整历史永远保存在 IndexedDB；这里只构造「本轮发给模型的工作上下文」
+    let working = raw;
+    if (window.ZWContext) {
+      try {
+        const ctx = window.ZWContext.buildWorkingContext({ messages: raw, contextSummary: conv.contextSummary }, { compress: D.settings.contextCompress !== false });
+        working = ctx.messages;
+        if (metaOut) Object.assign(metaOut, ctx.meta);
+      } catch (e) {
+        working = raw;
+        if (metaOut) metaOut.error = String((e && e.message) || e);
+      }
+    }
+    const out = [];
+    for (const m of working) {
+      const item = { role: m.role, content: m.content || '' };
+      if (m.role === 'user' && m.images && m.images.length) item.images = m.images.map((img) => ({ ...img }));
       // 连续的用户消息（例如上一轮失败后用户补发「继续」）合并成一条发给模型，避免模型只看到最后一句「继续」
       const prev = out[out.length - 1];
       if (item.role === 'user' && prev && prev.role === 'user') {
@@ -1170,7 +1260,21 @@
     conv.updatedAt = now;
     let payload;
     try {
-      payload = buildHistoryPayload(conv, assistant.id);
+      const contextMeta = {};
+      payload = buildHistoryPayload(conv, assistant.id, contextMeta);
+      const controller = new AbortController();
+      const stream = { convId: conv.id, msgId: assistant.id, controller, conv, assistant, paintScheduled: false, done: null, cancelRequested: false, requestId: 'req_' + uid('r'), contextMeta };
+      activeStream = stream;
+      // 发送的同步阶段就登记会话级任务：图片整理、提交后台任务期间切换会话/停止/清空也能找到它
+      jobByConv.set(conv.id, stream);
+      state.autoScroll = true;
+      state.symbolsOpen = false;
+      persistSoon();
+      renderTopbar();
+      renderSidebar();
+      renderChatPage();
+      runStream(stream, payload);
+      return;
     } catch (err) {
       assistant.error = '整理对话上下文时出错：' + ((err && err.message) || '未知错误');
       assistant.errorCode = 'context_error';
@@ -1179,18 +1283,6 @@
       renderTopbar(); renderSidebar(); renderChatPage();
       return;
     }
-    const controller = new AbortController();
-    const stream = { convId: conv.id, msgId: assistant.id, controller, conv, assistant, paintScheduled: false, done: null, cancelRequested: false, requestId: 'req_' + uid('r') };
-    activeStream = stream;
-    // 发送的同步阶段就登记会话级任务：图片整理、提交后台任务期间切换会话/停止/清空也能找到它
-    jobByConv.set(conv.id, stream);
-    state.autoScroll = true;
-    state.symbolsOpen = false;
-    persistSoon();
-    renderTopbar();
-    renderSidebar();
-    renderChatPage();
-    runStream(stream, payload);
   }
   function scheduleStreamPaint(stream) {
     if (stream.paintScheduled || document.hidden) return;
@@ -1281,12 +1373,14 @@
   /* ---------------- 电脑端后台任务：轮询快照 + 重连 ---------------- */
   function applyJobSnapshot(stream, job) {
     if (!stream || !job) return;
-    const key = [job.status, job.updatedAt, job.model, (job.content || '').length, (job.reasoning || '').length, job.statusText || ''].join('|');
+    const artifactsKey = Array.isArray(job.artifacts) ? job.artifacts.map((a) => (a && a.id) || '').join(',') : '';
+    const key = [job.status, job.updatedAt, job.model, (job.content || '').length, (job.reasoning || '').length, job.statusText || '', artifactsKey].join('|');
     if (stream.lastSnapshotKey === key) return;
     stream.lastSnapshotKey = key;
     const a = stream.assistant;
     if (typeof job.content === 'string' && job.content !== a.content) a.content = job.content;
     if (typeof job.reasoning === 'string' && job.reasoning !== a.reasoning) a.reasoning = job.reasoning;
+    if (Array.isArray(job.artifacts)) a.artifacts = job.artifacts;
     if (job.model) a.model = String(job.model);
     if (job.status === 'running') {
       a.statusText = job.statusText || (!a.content && !a.reasoning ? '已交给电脑端后台思考，切换页面或开新对话都不会中断…' : '');
@@ -1651,6 +1745,114 @@
     return items.map((it) => it.id);
   }
 
+  /* ---------------- 上下文工作区：token 估算、检查点摘要与可视化（v1.4.0） ---------------- */
+  function formatTokenCount(n) {
+    n = Math.max(0, Number(n) || 0);
+    return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
+  }
+  function rawSummaryMessages(conv) {
+    return (conv && conv.messages || []).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && !m.error && (String(m.content || '').trim() || (m.role === 'user' && m.images && m.images.length)))
+      .map((m) => ({ id: m.id || '', role: m.role, content: m.content || '', imageCount: m.images ? m.images.length : 0 }));
+  }
+  function summaryEndpointSupported() {
+    return Boolean(state.backend && !isClientMode() && state.backend.capabilities && state.backend.capabilities.jobs);
+  }
+  async function generateSummaryFor(conv, targetMessages, sourceHash, throughMessageId, manual) {
+    if (!conv || !window.ZWContext) return false;
+    if (!Array.isArray(targetMessages) || !targetMessages.length) return false;
+    if (!summaryEndpointSupported()) {
+      if (manual) showToast('当前模式暂不支持自动摘要（电脑端服务模式支持）；仍会按需省略旧图，不改本地历史。', 'info');
+      return false;
+    }
+    if (summaryInFlight.has(conv.id)) { if (manual) showToast('正在生成摘要，请稍候…'); return false; }
+    summaryInFlight.add(conv.id);
+    conv.summaryStatus = 'generating';
+    if (state.page === 'chat' && D.activeId === conv.id) renderChatPage();
+    clientDiag('summary-start', { phase: 'summarizing', messageCount: targetMessages.length, bytes: new Blob([JSON.stringify(targetMessages)]).size });
+    try {
+      const res = await timedFetch(apiUrl('summarize'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: targetMessages.map((m) => ({ id: m.id || '', role: m.role, content: m.content || '', imageCount: m.imageCount || 0 })) }) }, 300000, null);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok || !data.summary) {
+        const err = new Error((data && data.error && data.error.message) || ('摘要生成失败（HTTP ' + res.status + '）'));
+        err.code = (data && data.error && data.error.code) || 'summary_failed';
+        throw err;
+      }
+      if (!D.conversations.includes(conv)) return false;
+      // 摘要只覆盖当时那批旧消息：保存前核对来源哈希与截止消息，期间消息被改/删就丢弃旧摘要，绝不套用错位内容
+      const validNow = rawSummaryMessages(conv);
+      const idx = validNow.findIndex((m) => m.id === throughMessageId);
+      if (idx < 0 || window.ZWContext.sourceHash(validNow.slice(0, idx + 1)) !== sourceHash) {
+        clientDiag('summary-stale', { phase: 'summarizing', messageCount: targetMessages.length });
+        if (manual) showToast('对话刚有更新，摘要未保存；请再点一次重新生成。', 'info');
+        return false;
+      }
+      const src = data.summary || {};
+      const stored = { version: 1, throughMessageId, sourceHash, updatedAt: Date.now(), model: (state.backend && state.backend.config && state.backend.config.model) || '' };
+      for (const k of ['topics', 'facts', 'formulas', 'mistakes', 'unresolved', 'imageRefs']) stored[k] = Array.isArray(src[k]) ? src[k].filter((x) => typeof x === 'string' && x.trim()).slice(0, 30) : [];
+      if (!window.ZWContext.summaryHasContent(stored)) throw new Error('摘要没有产生有效内容，已保留完整历史。');
+      conv.contextSummary = stored;
+      conv.summaryStatus = '';
+      persistSoon();
+      clientDiag('summary-done', { phase: 'done', messageCount: targetMessages.length, bytes: new Blob([JSON.stringify(stored)]).size });
+      if (manual) showToast('检查点摘要已更新：下一轮只发送摘要 + 最近原文/必要图片，本地完整历史不变。');
+      return true;
+    } catch (err) {
+      conv.summaryStatus = '';
+      clientDiag('summary-error', { phase: 'summarizing', code: (err && err.code) || '', message: (err && err.message) || '' });
+      if (manual) showToast((err && err.message) || '摘要生成失败，已继续使用完整历史。', 'error');
+      return false;
+    } finally {
+      summaryInFlight.delete(conv.id);
+      if (state.page === 'chat' && D.activeId === conv.id) renderChatPage();
+    }
+  }
+  function maybeGenerateSummary(conv, meta) {
+    if (!conv || !meta || !meta.needsSummary || !Array.isArray(meta.summarizeMessages) || !meta.summarizeMessages.length) return;
+    generateSummaryFor(conv, meta.summarizeMessages, meta.sourceHash, meta.throughMessageId, false).catch(() => {});
+  }
+  async function regenerateSummaryForActive() {
+    const conv = getActiveConv();
+    if (!conv || !window.ZWContext) return;
+    const valid = rawSummaryMessages(conv);
+    const plan = window.ZWContext.summarizePlan(valid, window.ZWContext.DEFAULTS);
+    if (!plan.covered.length) { showToast('当前对话还不需要摘要：消息数量还少，直接完整发送更准确。', 'info'); return; }
+    if (!summaryEndpointSupported()) { showToast('当前模式暂不支持自动摘要（电脑端服务模式支持）；仍会按需省略旧图，不改本地历史。', 'info'); return; }
+    closeModal();
+    const ok = await generateSummaryFor(conv, plan.covered, window.ZWContext.sourceHash(plan.covered), plan.covered[plan.covered.length - 1].id, true);
+    if (ok) openContextInfo();
+  }
+  function contextInfoFor(conv) {
+    if (!conv || !window.ZWContext) return null;
+    try { return window.ZWContext.buildWorkingContext({ messages: conv.messages, contextSummary: conv.contextSummary }, { compress: D.settings.contextCompress !== false }); } catch (e) { return null; }
+  }
+  function contextChipHtml(conv) {
+    const ctx = contextInfoFor(conv);
+    if (!ctx) return '';
+    const m = ctx.meta;
+    const label = conv.summaryStatus === 'generating' ? '正在生成摘要…' : (m.compressed ? '已压缩历史' : (m.needsSummary ? '长对话 · 待生成摘要' : '上下文'));
+    return '<button type="button" class="context-chip' + (m.compressed ? ' compressed' : '') + '" data-action="open-context-info" title="查看本轮发给模型的上下文与 token 估算（本地完整历史不变）">' + I('archive') + label + ' · 约 ' + formatTokenCount(m.estimatedTokens) + ' tokens</button>';
+  }
+  function openContextInfo() {
+    const conv = getActiveConv();
+    if (!conv || !window.ZWContext) return;
+    const ctx = contextInfoFor(conv);
+    const m = ctx.meta;
+    const s = conv.contextSummary;
+    const pct = m.fullTokens > 0 ? Math.max(0, Math.round((m.savedTokens / m.fullTokens) * 100)) : 0;
+    const sec = (title, arr) => Array.isArray(s && s[title]) && s[title].length ? '<section class="ctx-section"><h4>' + title + '</h4><ul>' + s[title].map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul></section>' : '';
+    const summaryHtml = s ? ('<div class="ctx-summary">' + sec('topics', '主题') + sec('facts', '已确认的结论') + sec('formulas', '关键公式（LaTeX）') + sec('mistakes', '错误与易混点') + sec('unresolved', '尚未解决') + sec('imageRefs', '图片线索') + '</div>') : '<p class="ctx-empty">还没有检查点摘要。' + (m.needsSummary ? '下一次回答完成后会自动在后台生成。' : '当历史估算超过约 16k tokens（或超过 30 条且超过 10k）时才会触发。') + '</p>';
+    const body = '<div class="ctx-modal">' +
+      '<div class="ctx-stats"><div><span>本地完整历史</span><b>' + rawSummaryMessages(conv).length + ' 条消息</b></div><div><span>完整历史估算</span><b>约 ' + formatTokenCount(m.fullTokens) + ' tokens</b></div><div><span>本轮实际发送估算</span><b>约 ' + formatTokenCount(m.estimatedTokens) + ' tokens</b></div><div><span>预计节省</span><b>' + (m.savedTokens > 0 ? pct + '%' : '—') + '</b></div></div>' +
+      '<p class="ctx-explain">压缩只影响「发给模型的工作上下文」，<b>不改 IndexedDB 里的任何原文，不删界面消息，不设置 max_tokens</b>。本轮发送：' + (m.compressed ? '检查点摘要 + 未覆盖原文 + ' : '') + '最近原文（默认最近 6 轮）' + (m.keptImageMessages ? ' + 最近 ' + m.keptImageMessages + ' 组题目图片' : '') + '。' + (m.droppedImages ? '已省略 ' + m.droppedImages + ' 张较早图片，本地原图仍可回看。' : '') + ' 当前工作上下文估算 ' + formatTokenCount(m.estimatedTokens) + ' tokens，其中保留图片 ' + (m.keptImageMessages || 0) + ' 组。</p>' +
+      '<p class="ctx-explain">摘要：' + (s ? '截止消息 <code>' + esc(String(s.throughMessageId).slice(0, 24)) + '…</code>，更新于 ' + formatShortDate(s.updatedAt) + '。' : '暂无。自动触发条件：历史估算 > 16k tokens，或超过 30 条且 > 10k tokens；摘要失败会回退完整历史，不会静默丢内容。') + (conv.summaryStatus === 'generating' ? ' 正在后台生成摘要…' : '') + '</p>' +
+      summaryHtml + '</div>';
+    const footer = '<button type="button" class="btn primary" data-action="regen-summary">' + I('refresh') + '重新生成摘要</button>' +
+      '<button type="button" class="btn soft" data-action="toggle-context-compress">' + I(D.settings.contextCompress !== false ? 'eye' : 'check') + (D.settings.contextCompress !== false ? '本轮使用完整历史' : '重新启用上下文压缩') + '</button>' +
+      '<button type="button" class="btn ghost" data-action="close-modal">关闭</button>';
+    openModal({ title: '本轮发送给模型的上下文', kicker: 'CONTEXT · 本地历史完整保留', body, footer, className: 'modal-wide note-modal ctx-modal-card', kind: 'generic' });
+    MD.enhance($('#modalLayer'));
+  }
+
   async function runStream(stream, payload) {
     const { conv, assistant, controller } = stream;
     const runStarted = Date.now();
@@ -1901,7 +2103,11 @@
       renderTopbar();
       renderSidebar();
       if (state.page === 'chat' && D.activeId === conv.id) renderChatPage();
-      if (!assistant.error) clientDiag('run-done', { phase: 'done', jobId: stream.jobId || '', elapsedMs: Date.now() - runStarted });
+      if (!assistant.error) {
+        if (assistant.usage && Number.isFinite(Number(assistant.usage.prompt_tokens))) { D.meta.lastPromptTokens = Number(assistant.usage.prompt_tokens); D.meta.lastPromptAt = Date.now(); }
+        clientDiag('run-done', { phase: 'done', jobId: stream.jobId || '', elapsedMs: Date.now() - runStarted, contentChars: assistant.content ? assistant.content.length : 0 });
+        maybeGenerateSummary(conv, stream.contextMeta);
+      }
     }
   }
   function stopStream() {
@@ -2915,6 +3121,16 @@
         break;
       }
       case 'go-solve': requestMode('solve'); break;
+      case 'open-context-info': openContextInfo(); break;
+      case 'regen-summary': regenerateSummaryForActive(); break;
+      case 'toggle-context-compress': {
+        D.settings.contextCompress = D.settings.contextCompress === false;
+        persistSoon();
+        closeModal();
+        renderChatPage();
+        showToast(D.settings.contextCompress ? '已启用上下文压缩（只影响发给模型的上下文，本地历史不变）' : '已暂停上下文压缩：下次发送将使用完整历史');
+        break;
+      }
       case 'start-review': startReviewSession(); break;
       case 'enroll-notes-review': enrollAllNotesForReview(); break;
       case 'review-note-now': reviewNoteNow(btn.dataset.id); break;
@@ -3182,7 +3398,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222d', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222e', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
