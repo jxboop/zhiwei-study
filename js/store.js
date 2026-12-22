@@ -8,7 +8,7 @@
   const STATE_KEY = 'state';
   const LS_KEY = 'zhiwei.state.v1';
 
-  const DEFAULT_SETTINGS = Object.freeze({ mode: 'solve', theme: 'auto', reading: 'normal', contextCompress: true });
+  const DEFAULT_SETTINGS = Object.freeze({ mode: 'solve', theme: 'auto', reading: 'normal', contextCompress: true, progressiveHints: false });
 
   function makeDefaultState() {
     return {
@@ -152,6 +152,7 @@
       theme: ['auto', 'light', 'dark'].includes(settingsRaw.theme) ? settingsRaw.theme : 'auto',
       reading: ['normal', 'comfortable', 'large'].includes(settingsRaw.reading) ? settingsRaw.reading : 'normal',
       contextCompress: settingsRaw.contextCompress !== false,
+      progressiveHints: Boolean(settingsRaw.progressiveHints),
     };
     if (Array.isArray(raw.conversations)) {
       const seen = new Set();

@@ -1048,3 +1048,8 @@ html[data-theme="dark"] .btn.primary { color: #f2faf7; background: linear-gradie
 .artifact-svg .labels text { fill: var(--text-3); font-size: 10px; }
 .artifact-cap { color: var(--text-3); font-size: 11px; line-height: 1.6; }
 .artifact-cap code { background: var(--code-bg); padding: 1px 4px; border-radius: 4px; color: var(--text-2); font-size: 11px; }
+
+.hint-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--card-2); color: var(--text-2); font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.hint-toggle:hover { border-color: var(--warm); color: var(--warm-ink); }
+.hint-toggle.on { background: var(--warm-soft); border-color: transparent; color: var(--warm-ink); font-weight: 650; }
+.hint-toggle svg { width: 12px; height: 12px; }

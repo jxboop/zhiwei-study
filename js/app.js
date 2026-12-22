@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.4.0';
+  const APP_VERSION = '1.5.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -632,7 +632,8 @@
     return '<div class="error-card"><span class="error-icon">' + I('alert') + '</span><div class="error-copy"><b>这次没有答上来</b><p>' + esc(m.error) + '</p></div><div class="error-actions">' + retryBtn + continueBtn + settingsBtn + '</div></div>';
   }
   function renderFollowups(mode) {
-    return '<div class="followups"><span class="followup-label">' + I('spark') + '接着问</span>' + (FOLLOWUPS[mode] || FOLLOWUPS.solve).map((t) =>
+    const items = D.settings.progressiveHints ? ['继续提示', '请给完整解答'] : (FOLLOWUPS[mode] || FOLLOWUPS.solve);
+    return '<div class="followups"><span class="followup-label">' + I('spark') + '接着问</span>' + items.map((t) =>
       '<button type="button" class="followup-chip" data-action="followup" data-text="' + esc(t) + '">' + esc(t) + '</button>'
     ).join('') + '</div>';
   }
@@ -798,7 +799,7 @@
       '</div></div>' +
       '<div class="symbol-palette" id="symbolPalette"' + (state.symbolsOpen ? '' : ' hidden') + '><span class="symbol-tip">点一下插入 LaTeX：</span>' + symbolPaletteHtml() + '</div>' +
       '</div>' +
-      '<div class="composer-foot"><span>' + (activeStream ? '正在生成，可随时停止' : '回答由 AI 生成，重要结论请自行验算') + '</span><span class="composer-meta">' + contextChipHtml(conv) + '<span class="composer-secure">' + I('lock') + privacyLabels().short + '</span></span></div>';
+      '<div class="composer-foot"><span>' + (activeStream ? '正在生成，可随时停止' : '回答由 AI 生成，重要结论请自行验算') + '</span><span class="composer-meta"><button type="button" class="hint-toggle' + (D.settings.progressiveHints ? ' on' : '') + '" data-action="toggle-progressive-hints" title="渐进提示：先只给下一步方向，不直接给完整解答">' + I('bulb') + '渐进提示 · ' + (D.settings.progressiveHints ? '开' : '关') + '</button>' + contextChipHtml(conv) + '<span class="composer-secure">' + I('lock') + privacyLabels().short + '</span></span></div>';
   }
   function autosize(ta) {
     if (!ta) return;
@@ -1056,6 +1057,10 @@
       out.push(item);
     }
     while (out.length > 1 && out[0].role !== 'user') out.shift();
+    if (D.settings.progressiveHints) {
+      const lastUser = [...out].reverse().find((m) => m.role === 'user');
+      if (lastUser) lastUser.content = (lastUser.content ? lastUser.content + '\n\n' : '') + '【本次请使用「渐进提示」模式：只给出下一步的思考方向或一个引导问题，最多给一个关键公式或第一步，不要给出完整解答、后续步骤或最终答案。回答结尾请提示：想继续可发送「继续提示」，想看完整解答请先关闭渐进提示。】';
+    }
     return out;
   }
   function payloadCharSize(payload) {
@@ -1845,6 +1850,7 @@
       '<div class="ctx-stats"><div><span>本地完整历史</span><b>' + rawSummaryMessages(conv).length + ' 条消息</b></div><div><span>完整历史估算</span><b>约 ' + formatTokenCount(m.fullTokens) + ' tokens</b></div><div><span>本轮实际发送估算</span><b>约 ' + formatTokenCount(m.estimatedTokens) + ' tokens</b></div><div><span>预计节省</span><b>' + (m.savedTokens > 0 ? pct + '%' : '—') + '</b></div></div>' +
       '<p class="ctx-explain">压缩只影响「发给模型的工作上下文」，<b>不改 IndexedDB 里的任何原文，不删界面消息，不设置 max_tokens</b>。本轮发送：' + (m.compressed ? '检查点摘要 + 未覆盖原文 + ' : '') + '最近原文（默认最近 6 轮）' + (m.keptImageMessages ? ' + 最近 ' + m.keptImageMessages + ' 组题目图片' : '') + '。' + (m.droppedImages ? '已省略 ' + m.droppedImages + ' 张较早图片，本地原图仍可回看。' : '') + ' 当前工作上下文估算 ' + formatTokenCount(m.estimatedTokens) + ' tokens，其中保留图片 ' + (m.keptImageMessages || 0) + ' 组。</p>' +
       '<p class="ctx-explain">摘要：' + (s ? '截止消息 <code>' + esc(String(s.throughMessageId).slice(0, 24)) + '…</code>，更新于 ' + formatShortDate(s.updatedAt) + '。' : '暂无。自动触发条件：历史估算 > 16k tokens，或超过 30 条且 > 10k tokens；摘要失败会回退完整历史，不会静默丢内容。') + (conv.summaryStatus === 'generating' ? ' 正在后台生成摘要…' : '') + '</p>' +
+      '<p class="ctx-explain">' + (D.meta && Number(D.meta.lastPromptTokens) ? '上次接口实际输入：<b>' + Number(D.meta.lastPromptTokens).toLocaleString('zh-CN') + ' tokens</b>' + (Number(D.meta.lastContextEstimate) ? '（本地估算 ' + formatTokenCount(D.meta.lastContextEstimate) + '；实际值还包含系统提示、工具定义等，所以可能更高）' : '') + '。' : '还没有收到接口的 usage 数据；上方为本地估算（中文字符≈1 token、ASCII≈1/3.6、每张图≈800 tokens）。') + '</p>' +
       summaryHtml + '</div>';
     const footer = '<button type="button" class="btn primary" data-action="regen-summary">' + I('refresh') + '重新生成摘要</button>' +
       '<button type="button" class="btn soft" data-action="toggle-context-compress">' + I(D.settings.contextCompress !== false ? 'eye' : 'check') + (D.settings.contextCompress !== false ? '本轮使用完整历史' : '重新启用上下文压缩') + '</button>' +
@@ -2104,7 +2110,10 @@
       renderSidebar();
       if (state.page === 'chat' && D.activeId === conv.id) renderChatPage();
       if (!assistant.error) {
-        if (assistant.usage && Number.isFinite(Number(assistant.usage.prompt_tokens))) { D.meta.lastPromptTokens = Number(assistant.usage.prompt_tokens); D.meta.lastPromptAt = Date.now(); }
+        if (assistant.usage && Number.isFinite(Number(assistant.usage.prompt_tokens))) {
+          D.meta.lastPromptTokens = Number(assistant.usage.prompt_tokens); D.meta.lastPromptAt = Date.now();
+          if (stream.contextMeta && Number.isFinite(Number(stream.contextMeta.estimatedTokens))) D.meta.lastContextEstimate = Number(stream.contextMeta.estimatedTokens);
+        }
         clientDiag('run-done', { phase: 'done', jobId: stream.jobId || '', elapsedMs: Date.now() - runStarted, contentChars: assistant.content ? assistant.content.length : 0 });
         maybeGenerateSummary(conv, stream.contextMeta);
       }
@@ -3114,7 +3123,12 @@
         }
         break;
       }
-      case 'followup': submitMessage(btn.dataset.text || '', { override: true }); break;
+      case 'followup': {
+        const ft = btn.dataset.text || '';
+        if (ft === '请给完整解答' && D.settings.progressiveHints) { D.settings.progressiveHints = false; persistSoon(); renderChatPage(); }
+        submitMessage(ft, { override: true });
+        break;
+      }
       case 'save-note': {
         const conv = getActiveConv();
         if (conv) toggleNoteForMessage(conv.id, btn.dataset.msgId, btn);
@@ -3122,6 +3136,13 @@
       }
       case 'go-solve': requestMode('solve'); break;
       case 'open-context-info': openContextInfo(); break;
+      case 'toggle-progressive-hints': {
+        D.settings.progressiveHints = !D.settings.progressiveHints;
+        persistSoon();
+        renderChatPage();
+        showToast(D.settings.progressiveHints ? '渐进提示已开启：知微先只给下一步方向，不直接给完整解答。' : '渐进提示已关闭：下一轮恢复完整讲解。');
+        break;
+      }
       case 'regen-summary': regenerateSummaryForActive(); break;
       case 'toggle-context-compress': {
         D.settings.contextCompress = D.settings.contextCompress === false;
@@ -3398,7 +3419,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222e', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222f', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
