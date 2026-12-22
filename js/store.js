@@ -199,6 +199,7 @@
           result,
           hintUsed: Boolean(l.hintUsed),
           durationMs: Math.max(0, Math.floor(Number(l.durationMs) || 0)),
+          ...(typeof l.errorTag === 'string' && l.errorTag.trim() ? { errorTag: l.errorTag.trim().slice(0, 24) } : {}),
         });
       }
       base.reviewLogs = base.reviewLogs.slice(-5000);

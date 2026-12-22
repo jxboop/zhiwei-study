@@ -1053,3 +1053,19 @@ html[data-theme="dark"] .btn.primary { color: #f2faf7; background: linear-gradie
 .hint-toggle:hover { border-color: var(--warm); color: var(--warm-ink); }
 .hint-toggle.on { background: var(--warm-soft); border-color: transparent; color: var(--warm-ink); font-weight: 650; }
 .hint-toggle svg { width: 12px; height: 12px; }
+
+/* 错因标签 / 考前错因防复发清单（v1.5.1） */
+.review-tag-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.review-tag-btn { padding: 8px 13px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--card-solid); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; transition: transform .12s ease, border-color .12s ease; }
+.review-tag-btn:hover { transform: translateY(-1px); border-color: var(--accent); color: var(--accent-ink); }
+.review-tag-btn.skip { color: var(--text-2); border-style: dashed; }
+.review-error-patterns { margin-top: 16px; padding: 18px; border-radius: 24px; background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow-card); }
+.review-error-patterns .review-due-head h3 { display: inline-flex; align-items: center; gap: 5px; }
+.review-error-patterns .review-due-head svg { width: 16px; height: 16px; color: var(--warm-ink); }
+.error-pattern-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+.error-pattern-card { padding: 10px 12px; border-radius: 13px; background: var(--card-2); border: 1px solid var(--line); }
+.error-pattern-card b { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13.5px; }
+.error-pattern-card em { font-style: normal; color: var(--warm-ink); font-size: 12px; font-weight: 650; white-space: nowrap; }
+.error-pattern-card small { display: block; margin-top: 4px; color: var(--text-2); font-size: 11.5px; line-height: 1.6; }
+.review-error-patterns .review-footnote { margin-top: 10px; }
+@media (max-width: 720px) { .error-pattern-grid { grid-template-columns: 1fr; } }

@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '1.5.0';
+  const APP_VERSION = '1.6.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -2216,6 +2216,14 @@
   /* ---------------- 闭卷再战：错题主动回忆与间隔复习（v1.3.0，GPT 产品建议 P0） ---------------- */
   const REVIEW_LADDER_DAYS = [1, 3, 7, 14, 30];
   const REVIEW_RESULT_LABEL = { again: '不会', hard: '提示/解析后会', good: '独立做对' };
+  const REVIEW_ERROR_TAGS = [
+    { id: 'concept', label: '概念不清', tip: '回看定义、定理的条件与反例，再合上书写一遍。' },
+    { id: 'formula', label: '公式记错', tip: '把公式和适用条件一起默写，尤其是符号与重数。' },
+    { id: 'calc', label: '计算失误', tip: '每写完一步立刻回头验算，放慢符号与系数运算。' },
+    { id: 'condition', label: '条件遗漏', tip: '先圈出定义域、可逆、正定、重根等限制条件。' },
+    { id: 'method', label: '思路不会', tip: '先写已知与所求，再找一个定理把两者搭桥。' },
+    { id: 'other', label: '其他', tip: '对照解析，回忆自己当时具体想到哪一步。' },
+  ];
   function ensureReviewData() {
     if (!Array.isArray(D.reviews)) D.reviews = [];
     if (!Array.isArray(D.reviewLogs)) D.reviewLogs = [];
@@ -2277,6 +2285,7 @@
     D.reviewLogs.push({
       id: uid('rlog'), questionId, at: now, result: ['again', 'hard', 'good'].includes(result) ? result : 'again',
       hintUsed: Boolean(meta.hintUsed), durationMs: Math.max(0, now - (Number(meta.startedAt) || now)),
+      ...(typeof meta.errorTag === 'string' && meta.errorTag.trim() ? { errorTag: meta.errorTag.trim().slice(0, 24) } : {}),
     });
     if (D.reviewLogs.length > 5000) D.reviewLogs = D.reviewLogs.slice(-5000);
     persistSoon();
@@ -2289,10 +2298,14 @@
     const good = logs.filter((l) => l.result === 'good').length;
     const active = D.reviews.filter((r) => D.notes.some((n) => n.id === r.questionId && !n.mastered));
     const upcoming = active.filter((r) => r.dueAt > Date.now()).sort((a, b) => a.dueAt - b.dueAt)[0] || null;
+    const since = Date.now() - 30 * 86400000;
+    const tagCounts = {};
+    for (const l of D.reviewLogs) if (l.at >= since && l.errorTag) tagCounts[l.errorTag] = (tagCounts[l.errorTag] || 0) + 1;
+    const patterns = Object.entries(tagCounts).map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count);
     return {
       due: dueReviewCount(), activeCards: active.length, todayCount: logs.length, goodToday: good,
       accuracy: logs.length ? Math.round((good / logs.length) * 100) + '%' : '—',
-      upcoming,
+      upcoming, patterns,
     };
   }
   function startReviewSession(ids) {
@@ -2344,13 +2357,20 @@
         '<button type="button" class="btn primary" data-action="review-reveal">我写完了，对照答案 ' + I('arrowRight') + '</button></div>' +
         '<p class="review-reminder">先独立动笔，哪怕只写出第一步，也比直接看解析记得牢。</p>';
     } else {
-      body = reviewQuestionPaper(note) +
-        '<section class="review-answer"><h3>' + I('book') + ' 对照解析</h3><div class="markdown">' + MD.renderMarkdown(note.answer) + '</div></section>' +
-        '<div class="review-rate"><h3>诚实评价这一步</h3><p>不是评价自己聪明不聪明，只是决定下次什么时候再见到它。</p><div class="review-rate-grid">' +
-        '<button type="button" class="review-rate-btn again" data-action="review-rate" data-result="again"><b>' + I('refresh') + '还是不会</b><small>10 分钟后再来，重新打基础</small></button>' +
-        '<button type="button" class="review-rate-btn hard" data-action="review-rate" data-result="hard"><b>' + I('bulb') + '提示/解析后会</b><small>明天再独立做一遍</small></button>' +
-        '<button type="button" class="review-rate-btn good" data-action="review-rate" data-result="good"><b>' + I('check') + '独立做对</b><small>下次按 ' + (REVIEW_LADDER_DAYS[Math.min(4, Number(card && card.stage) || 0)] || 30) + ' 天后复习</small></button>' +
-        '</div></div>';
+      const answerBlock = reviewQuestionPaper(note) +
+        '<section class="review-answer"><h3>' + I('book') + ' 对照解析</h3><div class="markdown">' + MD.renderMarkdown(note.answer) + '</div></section>';
+      if (session.pendingResult) {
+        body = answerBlock + '<div class="review-rate review-tag-panel"><h3>主要是哪里卡住了？</h3><p>选一个最贴近的错因（只保存在本机），之后会汇总成你的考前易错清单。</p><div class="review-tag-grid">' +
+          REVIEW_ERROR_TAGS.map((t) => '<button type="button" class="review-tag-btn" data-action="review-error-tag" data-tag="' + t.id + '">' + esc(t.label) + '</button>').join('') +
+          '<button type="button" class="review-tag-btn skip" data-action="review-error-tag" data-tag="">跳过，直接记录</button></div></div>';
+      } else {
+        body = answerBlock +
+          '<div class="review-rate"><h3>诚实评价这一步</h3><p>不是评价自己聪明不聪明，只是决定下次什么时候再见到它。</p><div class="review-rate-grid">' +
+          '<button type="button" class="review-rate-btn again" data-action="review-rate" data-result="again"><b>' + I('refresh') + '还是不会</b><small>10 分钟后再来，重新打基础</small></button>' +
+          '<button type="button" class="review-rate-btn hard" data-action="review-rate" data-result="hard"><b>' + I('bulb') + '提示/解析后会</b><small>明天再独立做一遍</small></button>' +
+          '<button type="button" class="review-rate-btn good" data-action="review-rate" data-result="good"><b>' + I('check') + '独立做对</b><small>下次按 ' + (REVIEW_LADDER_DAYS[Math.min(4, Number(card && card.stage) || 0)] || 30) + ' 天后复习</small></button>' +
+          '</div></div>';
+      }
     }
     return '<div class="review-page"><div class="review-wrap">' + head + '<article class="review-card">' + meta + body + '</article></div></div>';
   }
@@ -2383,13 +2403,19 @@
     const empty = !D.notes.length
       ? '<div class="review-empty"><div class="review-empty-art">' + I('refresh') + '</div><h3>先收下一两道值得再做的题</h3><p>在讲题回答下方点「错题本」，它就会出现在这里；到期后我们隐藏答案，陪你闭卷再做一遍。</p><button type="button" class="btn primary" data-action="go-solve">' + I('pen') + '去讲一道题</button></div>'
       : (st.due === 0 && !dueList ? '<div class="review-empty small"><div class="review-empty-art">' + I('check') + '</div><h3>今天没有到期的题</h3><p>' + (st.upcoming ? '下一道将在 <b>' + formatReviewDue(st.upcoming.dueAt) + '</b> 到期。现在可以复习错题本，或让知微讲一道新题。' : (notEnrolled > 0 ? '还有 ' + notEnrolled + ' 道未掌握的错题没有加入复习，点上面的按钮即可安排。' : '把错题加入复习后，到期时这里会提醒你闭卷重做。')) + '</p></div>' : '');
+    const patternsHtml = st.patterns.length
+      ? '<div class="review-error-patterns"><div class="review-due-head"><h3>' + I('alert') + ' 错因防复发清单</h3><span>最近 30 天 · 只在本机统计</span></div><div class="error-pattern-grid">' + st.patterns.slice(0, 6).map((p) => {
+        const def = REVIEW_ERROR_TAGS.find((t) => t.id === p.tag) || { label: p.tag, tip: '' };
+        return '<div class="error-pattern-card"><b>' + esc(def.label) + '<em>' + p.count + ' 次</em></b><small>' + esc(def.tip) + '</small></div>';
+      }).join('') + '</div><p class="review-footnote">考前优先看自己反复出现的错因，比盲目刷新题更有效。</p></div>'
+      : '';
     return '<div class="review-page"><div class="review-wrap">' +
       '<section class="notes-hero review-hero"><div class="notes-hero-copy"><span class="kicker">ACTIVE RECALL · 主动回忆</span><h2>先闭卷做一遍，<em>再把答案交给知微。</em></h2><p>看懂答案不等于会做。到期了就先在纸上独立完成，再对照解析，按真实情况安排下一次复习——这是把「看懂」变成「做对」的关键一步。</p></div>' +
       '<div class="notes-stats"><div class="note-stat"><span>今日到期</span><b id="reviewDueStat">' + st.due + '</b></div><div class="note-stat"><span>在复习计划</span><b>' + st.activeCards + '</b></div><div class="note-stat"><span>今日已复习</span><b>' + st.todayCount + '</b></div><div class="note-stat"><span>今日独立做对率</span><b>' + st.accuracy + '</b></div></div></section>' +
       '<div class="review-toolbar"><button type="button" class="btn primary" data-action="start-review"' + (st.due ? '' : ' disabled') + '>' + I('refresh') + '开始今日再战（' + st.due + ' 题）</button>' +
       (notEnrolled > 0 ? '<button type="button" class="btn soft" data-action="enroll-notes-review">' + I('plus') + '把 ' + notEnrolled + ' 道未掌握错题加入复习</button>' : '') +
       '<button type="button" class="btn ghost" data-action="page" data-page="notes">' + I('bookmark') + '打开错题本</button></div>' +
-      empty + dueList +
+      empty + dueList + patternsHtml +
       '<p class="review-footnote">间隔规则：不会 → 10 分钟后再来；提示或解析后会 → 明天再做；独立做对 → 按 1、3、7、14、30 天逐步拉长。所有复习记录只保存在本机，并随备份一起导出。</p>' +
       '</div></div>';
   }
@@ -2404,14 +2430,27 @@
   function rateReview(result) {
     const s = state.reviewSession;
     if (!s || s.idx >= s.ids.length) return;
+    // 「不会 / 提示后会」先问一个错因标签，再写入调度；「独立做对」直接记录
+    if (result === 'again' || result === 'hard') { s.pendingResult = result; renderReviewPage(); return; }
+    finishReviewRating(result, '');
+  }
+  function chooseReviewErrorTag(tag) {
+    const s = state.reviewSession;
+    if (!s || !s.pendingResult) return;
+    finishReviewRating(s.pendingResult, typeof tag === 'string' ? tag : '');
+  }
+  function finishReviewRating(result, errorTag) {
+    const s = state.reviewSession;
+    if (!s || s.idx >= s.ids.length) return;
     const questionId = s.ids[s.idx];
     const note = D.notes.find((n) => n.id === questionId);
     if (!note) { s.idx++; renderReviewPage(); return; }
-    const info = scheduleReviewResult(questionId, result, { hintUsed: s.hintUsed, startedAt: s.startedAt });
-    s.results.push({ questionId, title: note.title, result });
+    const info = scheduleReviewResult(questionId, result, { hintUsed: s.hintUsed, startedAt: s.startedAt, errorTag });
+    s.results.push({ questionId, title: note.title, result, ...(errorTag ? { errorTag } : {}) });
     s.idx++;
     s.showAnswer = false;
     s.hintUsed = false;
+    s.pendingResult = null;
     s.startedAt = Date.now();
     persistSoon();
     renderSidebar();
@@ -3163,6 +3202,7 @@
       case 'review-hint': if (state.reviewSession) { state.reviewSession.hintUsed = true; renderReviewPage(); } break;
       case 'review-reveal': if (state.reviewSession) { state.reviewSession.showAnswer = true; renderReviewPage(); } break;
       case 'review-rate': rateReview(btn.dataset.result); break;
+      case 'review-error-tag': chooseReviewErrorTag(btn.dataset.tag || ''); break;
       case 'set-note-filter': state.notesFilter = btn.dataset.filter || 'all'; updateNotesSummary(); renderNotesList(); break;
       case 'reset-note-filter': state.notesFilter = 'all'; state.notesQuery = ''; { const si = $('#notesSearch'); if (si) si.value = ''; } updateNotesSummary(); renderNotesList(); break;
       case 'open-note': openNoteModal(btn.dataset.id); break;
@@ -3419,7 +3459,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222f', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222g', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
