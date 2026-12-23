@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '2.2.0';
+  const APP_VERSION = '2.3.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -3696,7 +3696,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222o', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222p', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };

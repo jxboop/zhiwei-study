@@ -271,6 +271,23 @@
     return [...candidates.values()].sort((a, b) => b.score - a.score || a.conceptId.localeCompare(b.conceptId)).slice(0, 3);
   }
   function isPrereqWeak(c) { return Boolean(c && c.state && (c.state.failed + c.state.hinted + c.state.reported) > 0 && (c.state.verificationStreak || 0) === 0); }
+  /** GPT 3.0 架构 6.3：统一 TeachingPolicy 服务，结构化输出可解释教学决策（T1~T4）。 */
+  function decideTeachingPolicy(state, query, now = nowMs(), rankedInput) {
+    ensure(state); const ranked = rankedInput || rankConcepts(state, query, now); const explicitAnswer = /(直接(?:告诉|给|说|回答)|只要答案|别(?:讲|解释)了|不要提示|直接出结果)/.test(String(query || ''));
+    const targetConceptIds = ranked.map((r) => r.conceptId); const weakPre = ranked.find((r) => !r.isDirect && isPrereqWeak(r));
+    let level = 'T2', hintPolicy = '分步讲解，配合关键提问，先建立理解再尝试。', verificationMode = '用一道短题检查理解，不直接宣称掌握。', reason = '当前知识点已有学习线索，采用引导理解。', reasonCodes = ['guided_understanding'];
+    if (!ranked.length) { level = 'T2'; hintPolicy = '按当前问题正常回答；没有匹配到本地知识点时不强行套用记忆。'; verificationMode = 'none'; reason = ''; reasonCodes = ['no_concept_match']; }
+    else if (weakPre) { level = 'T1'; hintPolicy = '先直觉、定义、最小例子补前置，再进入当前题，不一次灌完整推导。'; verificationMode = '先完成前置小检查，再回到原题。'; reason = '前置知识薄弱：先补「' + conceptLabel(weakPre.conceptId) + '」的必要基础，再进入当前题。'; reasonCodes = ['prerequisite_gap', 'foundation_first']; }
+    else { const withError = ranked.find((r) => (state.memory.mistakePatterns || []).some((m) => m.count > 0 && m.conceptIds && m.conceptIds.includes(r.conceptId)));
+      if (withError) { level = 'T2'; hintPolicy = '针对已知错因分步纠错，给关键提问，不泛泛复习。'; verificationMode = '针对错因做一次短验证。'; reason = '存在明确错因：针对「' + conceptLabel(withError.conceptId) + '」的相关错因做一次纠错提醒，不泛泛复习。'; reasonCodes = ['known_mistake', 'targeted_correction']; }
+      else { const due = ranked.find((r) => r.evaluation.reviewDue); const stable = ranked.some((r) => r.evaluation.stage === 'stable' && (r.state.verificationStreak || 0) >= 1); const independent = ranked.some((r) => (r.state.independent || 0) >= 1 || (r.state.verificationStreak || 0) >= 1);
+        if (stable || due) { level = 'T4'; hintPolicy = stable ? '减少重复解释，直接进阶；用变式/反例验证迁移。' : '先少量提示，让学生独立完成一道简短验证题，再决定讲解深度。'; verificationMode = '陌生变式或延迟独立验证，不直接判定遗忘。'; reason = due ? '掌握已过期：先用一道简短问题验证「' + conceptLabel(due.conceptId) + '」，再决定讲解深度，不直接判定遗忘。' : '稳定掌握：减少重复解释，直接进阶到当前题的关键步骤。'; reasonCodes = [stable ? 'stable_mastery' : 'verification_due', 'transfer']; }
+        else if (independent) { level = 'T3'; hintPolicy = '少提示，先让学生独立尝试，再给反馈；不要一上来给完整解答。'; verificationMode = '独立作答后再核对。'; reason = '已有独立学习证据：先独立训练，再给反馈。'; reasonCodes = ['independent_evidence', 'independent_practice']; }
+        else { level = 'T2'; hintPolicy = '分步引导、关键提问，提供最少必要提示。'; verificationMode = '辅助完成后安排一次独立验证。'; reason = '已接触但缺少独立证据：采用引导理解并安排独立验证。'; reasonCodes = ['no_independent_evidence', 'guided_understanding']; } } }
+    if (explicitAnswer && ranked.length) { hintPolicy = '用户明确要求直接回答：直接说明结论，不强制测验；长期背景只作参考。'; verificationMode = 'none'; reason = '用户明确要求直接回答：直接说明结论，不强制测验；长期背景只作参考。'; reasonCodes = ['explicit_answer_override']; }
+    return { level, targetConceptIds, prerequisiteGaps: weakPre ? [weakPre.conceptId] : [], hintPolicy, verificationMode, reasonCodes, reason, explicitAnswer };
+  }
+
   /** 生成给当前轮模型的「学习记忆背景」，严格限制长度，标明证据与不确定性。不注入原始聊天。 */
   function buildContext(state, query, now = nowMs(), opts = {}) {
     ensure(state); const settings = state.settings; if (!settings.memoryEnabled || !settings.memoryPersonalization) return '';
@@ -289,16 +306,9 @@
       const verified = c.lastVerifiedAt ? new Date(c.lastVerifiedAt).toISOString().slice(0, 10) : '未知（不推测遗忘）';
       detail.push(`${conceptLabel(r.conceptId)}：${label}（近30天复习证据：独立做对 ${c.independent} 次、提示后会 ${c.hinted} 次、不会 ${c.failed} 次${c.reported ? '、主动表达困难 ' + c.reported + ' 次' : ''}；上次独立验证：${verified}${ev.reviewDue ? '；' + ev.reviewReason : ''}）`);
     }
-    // 教学策略（任务块 3.1 的优先级）：前置薄弱 → 明确错因 → 掌握过期 → 稳定掌握；用户明确要答案时不强制测验
-    const weakPre = ranked.find((r) => !r.isDirect && isPrereqWeak(r));
-    const explicitAnswer = /(直接(?:告诉|给|说|回答)|只要答案|别(?:讲|解释)了|不要提示|直接出结果)/.test(String(query || ''));
-    let policy = '';
-    if (ranked.length) {
-      if (explicitAnswer) policy = '用户明确要求直接回答：直接说明结论，不强制测验；长期背景只作参考。';
-      else if (weakPre) policy = `前置知识薄弱：先补「${conceptLabel(weakPre.conceptId)}」的必要基础，再进入当前题。`;
-      else { const withError = ranked.find((r) => (state.memory.mistakePatterns || []).some((m) => m.count > 0 && m.conceptIds && m.conceptIds.includes(r.conceptId))); if (withError) policy = `存在明确错因：针对「${conceptLabel(withError.conceptId)}」的相关错因做一次纠错提醒，不泛泛复习。`; else { const due = ranked.find((r) => r.evaluation.reviewDue); if (due) policy = `掌握已过期：先用一道简短问题验证「${conceptLabel(due.conceptId)}」，再决定讲解深度，不直接判定遗忘。`; else if (ranked.some((r) => r.state.verificationStreak >= 1)) policy = '稳定掌握：减少重复解释，直接进阶到当前题的关键步骤。'; } }
-      detail.push('教学策略：' + policy);
-    }
+    // 统一 TeachingPolicy 服务（GPT 3.0 架构 6.3）
+    const decision = decideTeachingPolicy(state, query, now, ranked); const policy = decision.reason;
+    if (ranked.length) detail.push('教学策略：' + policy);
     // 相关错误模式：只带与当前命中知识点关联的重复错因
     for (const m of (state.memory.mistakePatterns || [])) { if (m.count < 2) continue; if (!rel.some((cid) => m.conceptIds.includes(cid))) continue; detail.push(`相关反复错因：${m.label}（${m.count} 次复习证据，涉及 ${m.conceptIds.map(conceptLabel).join('、')}）→ 若自然，可提醒一个针对性自检点。`); }
     // 相关历史学习经历（低置信、只列本地确定性生成的主题摘要，不附带聊天原文）
@@ -390,6 +400,6 @@
   function clearMemory(state) {
     ensure(state); state.memory = makeDefaultMemory(); state.learner = normalizeLearner(null); state.settings.memoryEnabled = false;
   }
-  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, generateLearningPlan, conceptDetail, learningMetrics, completeMatchingPlanItems, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, ingestAiCandidates, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
+  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, generateLearningPlan, conceptDetail, learningMetrics, completeMatchingPlanItems, decideTeachingPolicy, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, ingestAiCandidates, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
   root.ZWMemory = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
