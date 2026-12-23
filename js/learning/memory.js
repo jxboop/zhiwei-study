@@ -354,9 +354,42 @@
     const relatedEpisodes = (state.memory.episodes || []).filter((e) => (e.conceptIds || []).includes(conceptId)).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 5);
     return { conceptId, label: def.label, subject: def.subject, prerequisites: def.prerequisites || [], state: c, evaluation: evaluateConceptState(c, now), relatedNotes, relatedMistakes, relatedEpisodes };
   }
+  /** GPT 3.0 架构 M3.8 学习指标引擎：每个指标都带统计窗口、分子分母和定义，不把模型主观评价当依据。 */
+  function learningMetrics(state, opts = {}) {
+    ensure(state); const now = opts.now || nowMs(); const days = Math.max(1, Math.min(90, Number(opts.days) || 7)); const start = now - days * 86400000;
+    const logs = (state.reviewLogs || []).filter((l) => l && Number(l.at) >= start && Number(l.at) <= now);
+    const independentOf = (l) => l.result === 'good' && !l.hintUsed;
+    const attempts = logs.length, independent = logs.filter(independentOf).length, hinted = logs.filter((l) => l.hintUsed).length;
+    // 每题每自然日首答（去重同日重做），与「今日首答独立做对率」同口径
+    const firstMap = new Map();
+    for (const l of logs) { if (!l.questionId) continue; const k = l.questionId + '|' + localDayKey(l.at); const old = firstMap.get(k); if (!old || l.at < old.at) firstMap.set(k, l); }
+    const firstLogs = [...firstMap.values()], firstIndependent = firstLogs.filter(independentOf).length;
+    const stageCounts = { unknown: 0, learning: 0, practicing: 0, independent: 0, stable: 0 }; let dueVerifications = 0;
+    for (const c of (state.memory.conceptStates || [])) { const ev = evaluateConceptState(c, now); if (stageCounts[ev.stage] !== undefined) stageCounts[ev.stage]++; if (ev.reviewDue) dueVerifications++; }
+    const activeNotes = (state.notes || []).filter((n) => !n.mastered);
+    const dueReviewCount = (state.reviews || []).filter((r) => r && r.dueAt <= now && activeNotes.some((n) => n.id === r.questionId)).length;
+    const rate = (num, den) => den > 0 ? Math.round((num / den) * 100) + '%' : '—';
+    return {
+      windowDays: days, windowStart: start, windowEnd: now, sources: ['reviewLogs', 'reviews', 'notes', 'memory.conceptStates'], generatedAt: now,
+      attempts, independent, hinted, firstAttempts: firstLogs.length, firstIndependent, dueReviews: dueReviewCount, dueVerifications, stageCounts,
+      rates: { firstIndependent: rate(firstIndependent, firstLogs.length), independentRate: rate(independent, attempts), hintDependency: rate(hinted, attempts) },
+      definitions: {
+        firstIndependent: '统计窗口内、每道题每个本地自然日只取最早一条复习记录的独立做对率；同日重做不覆盖首答，提示/看解析不算独立',
+        independentRate: '窗口内全部独立做对复习次数 / 全部复习次数（包含重复练习，仅作练习表现参考）',
+        hintDependency: '窗口内使用提示的复习次数 / 全部复习次数',
+        dueReviews: '当前已到期且对应未掌握错题的复习卡数量（实时快照，不是窗口历史）',
+        dueVerifications: '当前达到 14/30 天验证周期的知识点数量（实时派生）',
+      },
+    };
+  }
+  /** 完成复习后，把当天对应计划项标 completed（只改计划状态，不伪造证据）。 */
+  function completeMatchingPlanItems(state, type, targetIds, now = nowMs()) {
+    ensure(state); const date = localDayKey(now); const id = 'plan:' + date + ':' + type + ':' + (targetIds || []).join('+'); const ps = state.memory.planStatus || (state.memory.planStatus = {});
+    if (!(id in ps) || ps[id] === 'proposed' || ps[id] === 'accepted') { ps[id] = 'completed'; return true; } return false;
+  }
   function clearMemory(state) {
     ensure(state); state.memory = makeDefaultMemory(); state.learner = normalizeLearner(null); state.settings.memoryEnabled = false;
   }
-  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, generateLearningPlan, conceptDetail, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, ingestAiCandidates, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
+  const api = { SCHEMA, CONCEPTS, PREREQUISITES, ERROR_LABELS, validateConceptGraph, evaluateConceptState, rankConcepts, isPrereqWeak, generateLearningPlan, conceptDetail, learningMetrics, completeMatchingPlanItems, makeDefaultLearner, makeDefaultMemory, normalizeLearner, normalizeMemory, normalizeSettings, syncLearningEvents, analyzeConversationHistory, ingestAiCandidates, resolveCandidateEvent, removeConversationMemory, recomputeDerived, detectConcepts, conceptLabel, buildContext, relevantConcepts, recordExplicitProfile, clearMemory };
   root.ZWMemory = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

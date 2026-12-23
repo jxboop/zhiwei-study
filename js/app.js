@@ -8,7 +8,7 @@
   const I = window.I;
   const Store = window.ZWStore;
   const MD = window.ZWMarkdown;
-  const APP_VERSION = '2.1.0';
+  const APP_VERSION = '2.2.0';
   const esc = (v) => MD.escapeHtml(v);
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -2274,7 +2274,17 @@
     const plan = M.generateLearningPlan(D, { now: nowTs, minutes: D.settings.studyMinutes || 20 });
     const planTypeLabel = { review: '闭卷复习', verify: '独立验证', repair: '纠偏/补前置', practice: '练习', continue: '继续学习' };
     const planStatusLabel = { proposed: '待接受', accepted: '已接受', completed: '已完成', skipped: '已跳过' };
-    const planHtml = plan.items.length ? '<div class="memory-plan-list">' + plan.items.map((it) => '<div class="memory-plan-item ' + esc(it.status) + '"><div><div class="memory-plan-top"><span class="memory-plan-type">' + esc(planTypeLabel[it.type] || it.type) + '</span><b>' + esc(it.title) + '</b><em>约 ' + it.estimatedMinutes + ' 分钟</em></div><small>原因：' + esc(it.reason) + '</small><div class="memory-plan-actions">' + (it.status === 'proposed' ? '<button type="button" class="btn tiny soft" data-action="plan-item-action" data-id="' + esc(it.id) + '" data-status="accepted">接受</button>' : '') + (it.status !== 'completed' && it.status !== 'skipped' ? '<button type="button" class="btn tiny soft" data-action="plan-item-action" data-id="' + esc(it.id) + '" data-status="completed">完成</button><button type="button" class="btn tiny ghost" data-action="plan-item-action" data-id="' + esc(it.id) + '" data-status="skipped">今天跳过</button>' : '') + '<span class="memory-plan-status">' + esc(planStatusLabel[it.status] || it.status) + '</span></div></div></div>').join('') + '</div>' : '<div class="memory-empty small">今天暂无待安排的到期复习/验证/纠偏任务；完成错题复习或留下学习记录后，这里会自动生成 3~5 个有限、有依据的本地建议。</div>';
+    const planHtml = plan.items.length ? '<div class="memory-plan-list">' + plan.items.map((it) => '<div class="memory-plan-item ' + esc(it.status) + '"><div><div class="memory-plan-top"><span class="memory-plan-type">' + esc(planTypeLabel[it.type] || it.type) + '</span><b>' + esc(it.title) + '</b><em>约 ' + it.estimatedMinutes + ' 分钟</em></div><small>原因：' + esc(it.reason) + '</small><div class="memory-plan-actions">' + (it.status !== 'completed' && it.status !== 'skipped' ? '<button type="button" class="btn tiny primary" data-action="plan-start" data-id="' + esc(it.id) + '" data-type="' + esc(it.type) + '" data-target="' + esc(it.targetIds.join('+')) + '">开始</button>' : '') + (it.status === 'proposed' ? '<button type="button" class="btn tiny soft" data-action="plan-item-action" data-id="' + esc(it.id) + '" data-status="accepted">接受</button>' : '') + (it.status !== 'completed' && it.status !== 'skipped' ? '<button type="button" class="btn tiny soft" data-action="plan-item-action" data-id="' + esc(it.id) + '" data-status="completed">完成</button><button type="button" class="btn tiny ghost" data-action="plan-item-action" data-id="' + esc(it.id) + '" data-status="skipped">今天跳过</button>' : '') + '<span class="memory-plan-status">' + esc(planStatusLabel[it.status] || it.status) + '</span></div></div></div>').join('') + '</div>' : '<div class="memory-empty small">今天暂无待安排的到期复习/验证/纠偏任务；完成错题复习或留下学习记录后，这里会自动生成 3~5 个有限、有依据的本地建议。</div>';
+    const metrics = M.learningMetrics(D, { now: nowTs, days: 7 });
+    const metricCard = (label, value, detail) => '<div class="memory-metric"><span>' + esc(label) + '</span><b>' + esc(value) + '</b><small>' + esc(detail) + '</small></div>';
+    const metricsHtml = '<div class="memory-metrics-grid">' +
+      metricCard('近 7 天首答独立做对率', metrics.rates.firstIndependent, metrics.firstIndependent + ' / ' + metrics.firstAttempts + ' 题（每题每日只看首答）') +
+      metricCard('近 7 天独立做对占比', metrics.rates.independentRate, metrics.independent + ' / ' + metrics.attempts + ' 次复习尝试（含重做）') +
+      metricCard('近 7 天提示依赖率', metrics.rates.hintDependency, metrics.hinted + ' / ' + metrics.attempts + ' 次使用提示') +
+      metricCard('稳定知识点', String(metrics.stageCounts.stable), '至少两次跨日独立做对；阶段分布：未知 ' + metrics.stageCounts.unknown + ' / 接触 ' + metrics.stageCounts.learning + ' / 练习 ' + metrics.stageCounts.practicing + ' / 独立 ' + metrics.stageCounts.independent + ' / 稳定 ' + metrics.stageCounts.stable) +
+      metricCard('待重新验证', String(metrics.dueVerifications), '达到 14/30 天验证周期的知识点') +
+      metricCard('当前到期复习', String(metrics.dueReviews), '到期且未掌握的错题卡（实时快照）') + '</div>' +
+      '<details class="memory-metric-defs"><summary>指标口径与数据来源（可追溯）</summary><ul><li>统计窗口：' + esc(formatFullDate(metrics.windowStart)) + ' → ' + esc(formatFullDate(metrics.windowEnd)) + '（近 ' + metrics.windowDays + ' 天）</li><li>数据来源：本地 ' + esc(metrics.sources.join('、')) + '</li>' + Object.values(metrics.definitions).map((d) => '<li>' + esc(d) + '</li>').join('') + '</ul></details>';
     const subjName = { linear_algebra: '线性代数', calculus: '高等数学', probability: '概率统计' };
     const mapIds = [...new Set([...M.CONCEPTS.map((c) => c.id), ...(D.memory.conceptStates || []).map((c) => c.conceptId)])];
     const mapHtml = '<div class="memory-map-groups">' + Object.keys(subjName).map((subj) => { const ids = M.CONCEPTS.filter((c) => c.subject === subj).map((c) => c.id); if (!ids.length) return ''; return '<div class="memory-map-group"><h4>' + esc(subjName[subj]) + '</h4><div class="memory-map-grid">' + ids.map((cid) => { const d = M.conceptDetail(D, cid, nowTs); const c = d.state; const noteCount = d.relatedNotes.length; return '<button type="button" class="memory-map-node stage-' + esc(d.evaluation.stage) + (d.evaluation.reviewDue ? ' due' : '') + '" data-action="open-concept-detail" data-id="' + esc(cid) + '"><b>' + esc(d.label) + '</b><small>阶段：' + esc(d.evaluation.stageLabel) + (d.evaluation.reviewDue ? ' · 待重新验证' : '') + ' · 错题 ' + noteCount + ' · 证据 ' + (c.independent + c.hinted + c.failed + c.reported) + '</small><small>前置：' + esc((d.prerequisites.map(M.conceptLabel).join('、') || '无')) + '</small></button>'; }).join('') + '</div></div>'; }).join('') + '</div>';
@@ -2284,6 +2294,7 @@
       '<div class="review-toolbar"><button type="button" class="btn ' + (enabled ? 'soft' : 'primary') + '" data-action="toggle-learning-memory">' + I('spark') + (enabled ? '暂停跨对话记忆' : '启用跨对话记忆') + '</button><button type="button" class="btn soft" data-action="analyze-history-memory"' + (enabled ? '' : ' disabled') + '>' + I('book') + '分析历史对话（本地）</button><button type="button" class="btn soft" data-action="rebuild-learning-memory">' + I('refresh') + '重新分析复习记录</button><button type="button" class="btn ghost danger" data-action="clear-learning-memory">' + I('trash') + '清空学习记忆</button></div>' +
       '<p class="review-footnote">历史分析当前采用 GPT 设计的「路径 A：本地确定性提取」——只扫描已有对话标题、用户自述和目标/困难关键词，生成低置信学习经历与候选记忆；不调用模型、不上传历史原文、不把 AI 的回答当证据，未匹配知识点的对话不会硬贴标签。候选记忆必须由你确认后才生效，忽略/删除会写入屏蔽记录，重新分析不会复活。</p>' +
       '<section class="memory-section"><h3>' + I('clock') + ' 今日学习建议（本地规则，不调用模型）</h3><div class="memory-plan-head"><span>建议学习时长：约 ' + plan.estimatedMinutes + ' 分钟（预算 ' + plan.minutes + ' 分钟）</span><div class="seg-control">' + [10, 20, 30].map((m) => '<button type="button" class="' + ((D.settings.studyMinutes || 20) === m ? 'active' : '') + '" data-action="set-study-minutes" data-minutes="' + m + '">' + m + ' 分钟</button>').join('') + '</div></div>' + planHtml + '<p class="review-footnote">优先级：已到期且影响当前目标的复习 > 近期重复关键错因 > 阻碍学习的前置知识 > 待独立验证 > 继续最近学习。最多 5 项、适配所选时长；不构造无限待办；AI 离线也能生成。</p></section>' +
+      '<section class="memory-section"><h3>' + I('calculator') + ' 学习指标（近 ' + metrics.windowDays + ' 天 · 每个数字可追溯口径）</h3>' + metricsHtml + '</section>' +
       '<section class="memory-section"><h3>我的目标与讲解偏好（由我确认，优先于推断）</h3><div class="memory-form"><label><span>学习目标</span><input id="learningGoal" type="text" maxlength="200" placeholder="例如：线性代数期末能独立做出二次型大题" value="' + esc(p.goal || '') + '"></label><label><span>考试日期</span><input id="learningDate" type="date" value="' + esc(p.examDate || '') + '"></label><label><span>讲解偏好</span><input id="learningPreference" type="text" maxlength="240" placeholder="例如：先用反例讲清定理条件，再给 formal 推导" value="' + esc(p.preference || '') + '"></label><button type="button" class="btn primary" data-action="save-learning-memory">' + I('check') + '保存到学习档案</button></div></section>' +
       '<section class="memory-section"><h3>待重新验证（' + dueConcepts.length + '）</h3>' + (dueHtml || '<div class="memory-empty small">目前没有超过验证周期的知识点。独立答对 1~2 次后 14 天待验证；连续独立答对 3 次后 30 天待验证；时间流逝不会直接判定遗忘。</div>') + '</section>' +
       '<section class="memory-section"><h3>知识掌握证据（不显示虚假百分比，只列可追溯证据）</h3>' + conceptCards + '</section>' +
@@ -2609,7 +2620,7 @@
     const note = D.notes.find((n) => n.id === questionId);
     if (!note) { s.idx++; renderReviewPage(); return; }
     const info = scheduleReviewResult(questionId, result, { hintUsed: s.hintUsed, startedAt: s.startedAt, errorTag });
-    try { if (window.ZWMemory) window.ZWMemory.syncLearningEvents(D); } catch (e) { /* memory optional */ }
+    try { if (window.ZWMemory) { window.ZWMemory.syncLearningEvents(D); window.ZWMemory.completeMatchingPlanItems(D, 'review', [questionId]); } } catch (e) { /* memory optional */ }
     s.results.push({ questionId, title: note.title, result, ...(errorTag ? { errorTag } : {}) });
     s.idx++;
     s.showAnswer = false;
@@ -3385,6 +3396,14 @@
         if (status && btn.dataset.id) { D.memory.planStatus = D.memory.planStatus || {}; D.memory.planStatus[btn.dataset.id] = status; persistSoon(); renderLearningPage(); showToast(status === 'completed' ? '已记录完成（仅计划状态，不伪造掌握证据）。' : (status === 'skipped' ? '今天已跳过这个建议。' : '已接受建议，按自己的节奏开始即可。')); }
         break;
       }
+      case 'plan-start': {
+        const type = btn.dataset.type || ''; const targets = String(btn.dataset.target || '').split('+').filter(Boolean); const id = btn.dataset.id || '';
+        if (id) { D.memory.planStatus = D.memory.planStatus || {}; D.memory.planStatus[id] = 'accepted'; persistSoon(); }
+        if (type === 'review' && targets[0]) { if (!startReviewSession([targets[0]])) { showToast('这道错题可能在错题本中不存在或已标记掌握。', 'info'); renderLearningPage(); } }
+        else if (type === 'continue' && targets[0]) { const c = (D.conversations || []).find((x) => x.id === targets[0]); if (c) switchConversation(c.id); else showToast('最近对话不存在。', 'info'); }
+        else if (targets[0]) { startRevalidation(targets[0]); }
+        break;
+      }
       case 'ai-analyze-conversation': analyzeConversationWithAI(btn.dataset.convId || ''); break;
       case 'open-source-conv': { const c = (D.conversations || []).find((x) => x.id === btn.dataset.convId); if (c) switchConversation(c.id); break; }
       case 'clear-learning-memory': {
@@ -3677,7 +3696,7 @@
     }
     if ('serviceWorker' in navigator) {
       const registerSW = () => {
-        navigator.serviceWorker.register('./sw.js?v=20261222n', { updateViaCache: 'none' })
+        navigator.serviceWorker.register('./sw.js?v=20261222o', { updateViaCache: 'none' })
           .then((reg) => { try { reg.update(); } catch (e) { /* ignore */ } })
           .catch(() => { /* offline shell optional */ });
       };
